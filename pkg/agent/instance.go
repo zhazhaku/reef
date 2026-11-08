@@ -35,6 +35,9 @@ type AgentInstance struct {
 	ContextWindow             int
 	SummarizeMessageThreshold int
 	SummarizeTokenPercent     int
+	// FinishGate 在 turn 收口前跑外部确定性验收脚本（REEF_FINISH_GATE 配置）。
+	// nil 表示未启用，行为与改动前完全一致。
+	FinishGate *FinishGate
 	Provider                  providers.LLMProvider
 	Sessions                  session.SessionStore
 	ContextBuilder            *ContextBuilder
@@ -246,6 +249,7 @@ func NewAgentInstance(
 		ContextWindow:             contextWindow,
 		SummarizeMessageThreshold: summarizeMessageThreshold,
 		SummarizeTokenPercent:     summarizeTokenPercent,
+		FinishGate:                NewFinishGateFromEnv(workspace),
 		Provider:                  provider,
 		Sessions:                  sessions,
 		ContextBuilder:            contextBuilder,

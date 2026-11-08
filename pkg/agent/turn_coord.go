@@ -247,6 +247,30 @@ func (al *AgentLoop) runTurn(ctx context.Context, ts *turnState, pipeline *Pipel
 				// Re-read exec.messages since ExecuteTools may have updated it
 				// (added tool results/skipped messages) before returning ControlContinue
 				messages = exec.messages
+
+				// ── Finish Gate ──────────────────────────────────────
+				// 每次工具执行后跑一次确定性验收。失败则把失败项作为
+				// user 消息注入末尾，模型下一轮能看到并修复。
+				// 末尾追加不污染 system 前缀，KV 缓存不受影响。
+				if ts.agent.FinishGate != nil && ts.gateInjections < maxGateInjections {
+					if res := ts.agent.FinishGate.Run(ctx, ts.agent.Workspace); !res.OK {
+						ts.gateInjections++
+						logger.WarnCF("agent", "Finish gate failed", map[string]any{
+							"agent_id":    ts.agentID,
+							"turn_id":     ts.turnID,
+							"iteration":   iteration,
+							"failed_ids":  res.FailedIDs,
+							"injection":   ts.gateInjections,
+							"max_inject":  maxGateInjections,
+							"gate_script": ts.agent.FinishGate.Script,
+						})
+						messages = append(messages, providers.Message{
+							Role:    "user",
+							Content: res.FeedbackMessage(),
+						})
+						exec.messages = messages
+					}
+				}
 				continue
 			case ToolControlBreak:
 				// Hard abort: delegate to abortTurn (sets TurnEndStatusAborted)
@@ -265,6 +289,33 @@ func (al *AgentLoop) runTurn(ctx context.Context, ts *turnState, pipeline *Pipel
 				if exec.allResponsesHandled {
 					finalContent = ""
 				}
+
+				// ── Finish Gate（收口前最后一道）─────────────────────
+				// 这是"模型认为做完了"的时刻，也是 gate 最该跑的位置。
+				// 只在 ToolControlContinue 跑是错的：最后一轮必然走 Break。
+				// FAIL → 注入 feedback 继续循环（模型下一轮能看到并修复），
+				// 有 maxGateInjections 上限防止判据有误时死循环。
+				if ts.agent.FinishGate != nil && ts.gateInjections < maxGateInjections {
+					if res := ts.agent.FinishGate.Run(ctx, ts.agent.Workspace); !res.OK {
+						ts.gateInjections++
+						logger.WarnCF("agent", "Finish gate blocked turn end", map[string]any{
+							"agent_id":    ts.agentID,
+							"turn_id":     ts.turnID,
+							"iteration":   iteration,
+							"failed_ids":  res.FailedIDs,
+							"injection":   ts.gateInjections,
+							"max_inject":  maxGateInjections,
+							"gate_script": ts.agent.FinishGate.Script,
+						})
+						messages = append(messages, providers.Message{
+							Role:    "user",
+							Content: res.FeedbackMessage(),
+						})
+						exec.messages = messages
+						continue
+					}
+				}
+
 				return pipeline.Finalize(ctx, turnCtx, ts, exec, turnStatus, finalContent)
 			}
 		}
@@ -287,6 +338,22 @@ func (al *AgentLoop) runTurn(ctx context.Context, ts *turnState, pipeline *Pipel
 	if ts.hardAbortRequested() {
 		turnStatus = TurnEndStatusAborted
 		return al.abortTurn(ts)
+	}
+
+	// ── Finish Gate 兜底 ──────────────────────────────────────
+	// 走到这里说明循环自然结束（模型不再调工具），已无法 continue 让模型修复。
+	// 若有未通过的判据，强行在回复前加醒目警告 —— 绝不静默交付未通过验收的东西。
+	if ts.agent.FinishGate != nil {
+		if res := ts.agent.FinishGate.Run(ctx, ts.agent.Workspace); !res.OK {
+			logger.WarnCF("agent", "Finish gate failed at natural turn end", map[string]any{
+				"agent_id":   ts.agentID,
+				"turn_id":    ts.turnID,
+				"failed_ids": res.FailedIDs,
+			})
+			finalContent = fmt.Sprintf(VerdictPrefix,
+				ts.gateInjections,
+				strings.Join(res.FailedIDs, ", ")) + finalContent
+		}
 	}
 
 	return pipeline.Finalize(ctx, turnCtx, ts, exec, turnStatus, finalContent)
