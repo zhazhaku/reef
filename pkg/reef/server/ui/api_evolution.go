@@ -104,7 +104,9 @@ func (s *ActivityStore) Query(eventType string, limit int) []ActivityEvent {
 	}
 
 	// Walk backwards (newest first) and collect up to `limit` matching events.
-	var result []ActivityEvent
+	// Non-nil empty slice so JSON responses encode "events":[] (frontend
+	// null-defence fix). handleV2Activity additionally guards nil.
+	result := make([]ActivityEvent, 0)
 	for i := len(s.events) - 1; i >= 0; i-- {
 		ev := s.events[i]
 		if eventType != "" && ev.Type != eventType {

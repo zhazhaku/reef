@@ -1,0 +1,343 @@
+/* lht.css — LHT 长程任务面板样式 (W5B UI) */
+/* 复用 theme.css 变量，覆盖 lht-* 类 */
+
+/* ─── App Container ─────────────────────────────── */
+.lht-app {
+    display: none;
+    padding: 16px;
+}
+
+/* ─── List Page ─────────────────────────────────── */
+.lht-list-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16px;
+}
+
+.lht-list-header h2 {
+    margin: 0;
+    color: var(--text-primary);
+}
+
+.lht-card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 16px;
+}
+
+.lht-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    cursor: pointer;
+    transition: border-color var(--transition), box-shadow var(--transition);
+}
+
+.lht-card:hover {
+    border-color: var(--accent);
+    box-shadow: var(--shadow);
+}
+
+.lht-card-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.lht-card-title {
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.4;
+}
+
+.lht-card-meta {
+    font-size: 12px;
+    color: var(--text-muted);
+    display: flex;
+    gap: 12px;
+    margin-top: 8px;
+}
+
+.lht-card-body {
+    color: var(--text-secondary);
+    font-size: 13px;
+}
+
+.lht-loading,
+.lht-empty {
+    color: var(--text-muted);
+    padding: 24px;
+    text-align: center;
+}
+
+/* ─── Dialog ────────────────────────────────────── */
+.lht-dialog {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+}
+
+.lht-dialog-content {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 24px;
+    width: 90%;
+    max-width: 480px;
+    box-shadow: var(--shadow-lg);
+}
+
+.lht-dialog-content h3 {
+    margin-top: 0;
+    color: var(--text-primary);
+}
+
+.lht-dialog-content input {
+    width: 100%;
+    padding: 10px 12px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    box-sizing: border-box;
+    margin-bottom: 16px;
+}
+
+.lht-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+/* ─── Detail Page: Status Bar ───────────────────── */
+.lht-status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+}
+
+.lht-status-info {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.lht-detail-title {
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.lht-badge {
+    display: inline-block;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.lht-progress-text,
+.lht-budget-text {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+/* ─── Detail Page: Three-column Layout ──────────── */
+.lht-detail-layout {
+    display: grid;
+    grid-template-columns: 260px 1fr 300px;
+    gap: 16px;
+    margin-bottom: 16px;
+}
+
+@media (max-width: 1100px) {
+    .lht-detail-layout {
+        grid-template-columns: 1fr;
+    }
+}
+
+.lht-panel {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    min-height: 200px;
+}
+
+.lht-panel h3 {
+    margin-top: 0;
+    margin-bottom: 12px;
+    font-size: 14px;
+    color: var(--text-primary);
+}
+
+.lht-panel h4 {
+    margin: 12px 0 8px;
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+/* Steps panel */
+.lht-steps-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.lht-step-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-light);
+    border-radius: var(--radius-sm);
+}
+
+.lht-step-status {
+    font-size: 14px;
+    flex-shrink: 0;
+}
+
+.lht-step-desc {
+    font-size: 13px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+}
+
+/* Stream panel */
+.lht-stream-log {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 480px;
+    overflow-y: auto;
+    font-family: "SF Mono", Consolas, monospace;
+}
+
+.lht-log-entry {
+    display: flex;
+    gap: 8px;
+    font-size: 12px;
+    padding: 4px 8px;
+    background: var(--bg-input);
+    border-radius: var(--radius-sm);
+    border-left: 3px solid var(--border);
+}
+
+.lht-log-time {
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.lht-log-msg {
+    color: var(--text-secondary);
+    word-break: break-word;
+}
+
+/* Review panel */
+.lht-review-content {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.lht-review-card {
+    background: var(--bg-input);
+    border: 1px solid var(--border-light);
+    border-radius: var(--radius-sm);
+    padding: 10px;
+}
+
+.lht-review-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+}
+
+.lht-review-issues {
+    padding-left: 16px;
+    margin: 6px 0 0;
+}
+
+.lht-review-issue {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-bottom: 2px;
+}
+
+.lht-artifacts-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+/* ─── Progress Bar ──────────────────────────────── */
+.lht-progress-bar {
+    height: 6px;
+    background: var(--bg-input);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-top: 8px;
+}
+
+.lht-progress-fill {
+    height: 100%;
+    background: var(--accent);
+    border-radius: 999px;
+    transition: width var(--transition);
+}
+
+/* ─── Control Bar ───────────────────────────────── */
+.lht-control-bar {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 16px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    flex-wrap: wrap;
+}
+
+.lht-control-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.lht-reply-section,
+.lht-insert-section {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex: 1;
+    min-width: 240px;
+}
+
+.lht-reply-section input,
+.lht-insert-section input {
+    flex: 1;
+    padding: 8px 12px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+}

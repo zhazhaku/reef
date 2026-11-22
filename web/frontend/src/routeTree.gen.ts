@@ -22,6 +22,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as ReefTasksRouteImport } from './routes/reef/tasks'
 import { Route as ReefOverviewRouteImport } from './routes/reef/overview'
 import { Route as ReefClientsRouteImport } from './routes/reef/clients'
+import { Route as ReefBoardRouteImport } from './routes/reef/board'
 import { Route as ConfigRawRouteImport } from './routes/config.raw'
 import { Route as ChannelsNameRouteImport } from './routes/channels/$name'
 import { Route as AgentToolsRouteImport } from './routes/agent/tools'
@@ -93,6 +94,11 @@ const ReefClientsRoute = ReefClientsRouteImport.update({
   path: '/clients',
   getParentRoute: () => ReefRoute,
 } as any)
+const ReefBoardRoute = ReefBoardRouteImport.update({
+  id: '/board',
+  path: '/board',
+  getParentRoute: () => ReefRoute,
+} as any)
 const ConfigRawRoute = ConfigRawRouteImport.update({
   id: '/raw',
   path: '/raw',
@@ -135,6 +141,7 @@ export interface FileRoutesByFullPath {
   '/agent/tools': typeof AgentToolsRoute
   '/channels/$name': typeof ChannelsNameRoute
   '/config/raw': typeof ConfigRawRoute
+  '/reef/board': typeof ReefBoardRoute
   '/reef/clients': typeof ReefClientsRoute
   '/reef/overview': typeof ReefOverviewRoute
   '/reef/tasks': typeof ReefTasksRoute
@@ -155,6 +162,7 @@ export interface FileRoutesByTo {
   '/agent/tools': typeof AgentToolsRoute
   '/channels/$name': typeof ChannelsNameRoute
   '/config/raw': typeof ConfigRawRoute
+  '/reef/board': typeof ReefBoardRoute
   '/reef/clients': typeof ReefClientsRoute
   '/reef/overview': typeof ReefOverviewRoute
   '/reef/tasks': typeof ReefTasksRoute
@@ -176,6 +184,7 @@ export interface FileRoutesById {
   '/agent/tools': typeof AgentToolsRoute
   '/channels/$name': typeof ChannelsNameRoute
   '/config/raw': typeof ConfigRawRoute
+  '/reef/board': typeof ReefBoardRoute
   '/reef/clients': typeof ReefClientsRoute
   '/reef/overview': typeof ReefOverviewRoute
   '/reef/tasks': typeof ReefTasksRoute
@@ -198,6 +207,7 @@ export interface FileRouteTypes {
     | '/agent/tools'
     | '/channels/$name'
     | '/config/raw'
+    | '/reef/board'
     | '/reef/clients'
     | '/reef/overview'
     | '/reef/tasks'
@@ -218,6 +228,7 @@ export interface FileRouteTypes {
     | '/agent/tools'
     | '/channels/$name'
     | '/config/raw'
+    | '/reef/board'
     | '/reef/clients'
     | '/reef/overview'
     | '/reef/tasks'
@@ -238,6 +249,7 @@ export interface FileRouteTypes {
     | '/agent/tools'
     | '/channels/$name'
     | '/config/raw'
+    | '/reef/board'
     | '/reef/clients'
     | '/reef/overview'
     | '/reef/tasks'
@@ -349,6 +361,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ReefClientsRouteImport
       parentRoute: typeof ReefRoute
     }
+    '/reef/board': {
+      id: '/reef/board'
+      path: '/board'
+      fullPath: '/reef/board'
+      preLoaderRoute: typeof ReefBoardRouteImport
+      parentRoute: typeof ReefRoute
+    }
     '/config/raw': {
       id: '/config/raw'
       path: '/raw'
@@ -425,12 +444,14 @@ const ConfigRouteWithChildren =
   ConfigRoute._addFileChildren(ConfigRouteChildren)
 
 interface ReefRouteChildren {
+  ReefBoardRoute: typeof ReefBoardRoute
   ReefClientsRoute: typeof ReefClientsRoute
   ReefOverviewRoute: typeof ReefOverviewRoute
   ReefTasksRoute: typeof ReefTasksRoute
 }
 
 const ReefRouteChildren: ReefRouteChildren = {
+  ReefBoardRoute: ReefBoardRoute,
   ReefClientsRoute: ReefClientsRoute,
   ReefOverviewRoute: ReefOverviewRoute,
   ReefTasksRoute: ReefTasksRoute,

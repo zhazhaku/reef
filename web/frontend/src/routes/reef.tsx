@@ -5,7 +5,7 @@ import {
   useRouterState,
   Link,
 } from "@tanstack/react-router"
-import { IconDashboard, IconListDetails, IconNetwork } from "@tabler/icons-react"
+import { IconDashboard, IconGridDots, IconListDetails, IconNetwork } from "@tabler/icons-react"
 import { useTranslation } from "react-i18next"
 import { cn } from "@/lib/utils"
 
@@ -16,6 +16,7 @@ export const Route = createFileRoute("/reef")({
 const tabs = [
   { to: "/reef/overview", label: "reef.overview", icon: IconDashboard },
   { to: "/reef/tasks", label: "reef.tasks", icon: IconListDetails },
+  { to: "/reef/board", label: "reef.board", icon: IconGridDots },
   { to: "/reef/clients", label: "reef.clients", icon: IconNetwork },
 ] as const
 

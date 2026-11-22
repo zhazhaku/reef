@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -11,7 +12,10 @@ import (
 	"sync"
 	"time"
 
+	channelui "github.com/zhazhaku/reef/pkg/channels/ui"
+	"github.com/zhazhaku/reef/pkg/memory"
 	"github.com/zhazhaku/reef/pkg/reef"
+	"github.com/zhazhaku/reef/pkg/seahorse"
 )
 
 //go:embed static
@@ -51,6 +55,11 @@ type TaskDecomposer interface {
 // ChatStore manages chat messages per task.
 type ChatStore interface {
 	Messages(taskID string) []ChatMessage
+	// MessagesBefore returns up to limit messages older than beforeID (cursor
+	// pagination, C1). beforeID is a message ID string; empty returns the
+	// first messages of the conversation. Implementations must not load the
+	// full history.
+	MessagesBefore(taskID, beforeID string, limit int) []ChatMessage
 	Send(taskID string, msg ChatMessage)
 }
 
@@ -63,6 +72,12 @@ type ChatMessage struct {
 	Content     string    `json:"content"`
 	ContentType string    `json:"content_type"` // "text", "code", "image", "file"
 	Timestamp   time.Time `json:"timestamp"`
+	// Step carries agent step metadata (thought / tool_call / tool_result) for
+	// persisted replay (B-1). It reuses the bridge AgentStepEvent payload
+	// shape so the frontend can rebuild its agentSteps map from chatroom
+	// messages after a session switch. Omitted for user messages and plain
+	// agent replies.
+	Step *AgentStepEvent `json:"step,omitempty"`
 }
 
 // TaskNode represents a node in a task decomposition tree.
@@ -100,6 +115,49 @@ func (s *MemoryChatStore) Messages(taskID string) []ChatMessage {
 	out := make([]ChatMessage, len(msgs))
 	copy(out, msgs)
 	return out
+}
+
+// MessagesBefore returns up to limit messages older than beforeID (cursor
+// pagination). beforeID is a message ID string; empty returns the first
+// messages of the conversation. The cursor itself is excluded, mirroring the
+// SeahorseChatStore behaviour. Messages are returned in chronological order.
+func (s *MemoryChatStore) MessagesBefore(taskID, beforeID string, limit int) []ChatMessage {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	msgs, ok := s.messages[taskID]
+	if !ok {
+		return []ChatMessage{}
+	}
+	if limit <= 0 {
+		return []ChatMessage{}
+	}
+	if beforeID == "" {
+		// First `limit` messages in chronological order.
+		if len(msgs) > limit {
+			msgs = msgs[:limit]
+		}
+		if len(msgs) == 0 {
+			return []ChatMessage{}
+		}
+		out := make([]ChatMessage, len(msgs))
+		copy(out, msgs)
+		return out
+	}
+	// Locate the cursor; return the `limit` messages strictly before it.
+	// All return paths yield a non-nil slice (P2-2) so JSON encodes `[]`
+	// instead of `null`.
+	for i, m := range msgs {
+		if m.ID == beforeID {
+			start := i - limit
+			if start < 0 {
+				start = 0
+			}
+			out := make([]ChatMessage, 0, i-start)
+			out = append(out, msgs[start:i]...)
+			return out
+		}
+	}
+	return []ChatMessage{}
 }
 
 // Send appends a message to the given task's chat.
@@ -158,15 +216,49 @@ func (eb *EventBus) Publish(event Event) {
 	}
 }
 
+// cacheControl wraps an http.Handler to add Cache-Control: no-cache for
+// static assets, preventing stale browser caches from breaking SPA routing.
+func cacheControl(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Handler serves the Web UI and API endpoints.
 type Handler struct {
-	registry    ClientRegistry
-	scheduler   TaskScheduler
-	startTime   time.Time
-	logger      *slog.Logger
-	eventBus    *EventBus
-	chatStore   ChatStore
+	registry     ClientRegistry
+	scheduler    TaskScheduler
+	startTime    time.Time
+	logger       *slog.Logger
+	eventBus     *EventBus
+	chatStore    ChatStore
 	evolutionHub EvolutionHub
+
+	// sessStore provides session metadata (jsonl + meta) for /api/v2/sessions.
+	// nil until injected; sessions endpoints degrade gracefully.
+	sessStore *memory.JSONLStore
+	// sessEngine provides session status/clear operations backed by seahorse.
+	// nil until injected.
+	sessEngine *seahorse.Engine
+	// reefIO implements .reefsession import/export (A4). nil until injected;
+	// export/import endpoints then return 503 Service Unavailable.
+	reefIO *ReefSessionIO
+	// sessMu serializes session creation (id generation + meta write).
+	sessMu sync.Mutex
+
+	// uiChannel is the in-process UI channel used to register the canonical
+	// session key for newly created sessions (P1-4 key consistency). nil until
+	// injected; session creation still works without it (agent derives scope).
+	uiChannel *channelui.UIChannel
+
+	// Bridge lifecycle (阶段 B 实时推送): forwards bus outbound messages to the
+	// SSE event bus as agent_thought/agent_tool_call/agent_tool_result/chat_message.
+	bridgeMu     sync.Mutex
+	bridgeCancel context.CancelFunc
+	bridgeDone   chan struct{}
+	bridgeTurn   map[string]*bridgeTurnState // chatKey -> turn/n counters
+	bridgeSeq    map[string]int64            // chatKey -> monotonic sequence
 }
 
 // NewHandler creates a new UI handler.
@@ -186,6 +278,41 @@ func (h *Handler) ChatStore() ChatStore {
 	return h.chatStore
 }
 
+// SetSessionStore injects the JSONL session metadata store used by the
+// /api/v2/sessions endpoints. Safe to call before routes are served.
+func (h *Handler) SetSessionStore(store *memory.JSONLStore) {
+	h.sessStore = store
+}
+
+// SetSeahorseEngine injects the optional seahorse engine used for session
+// status and clear operations by the /api/v2/sessions endpoints.
+func (h *Handler) SetSeahorseEngine(e *seahorse.Engine) {
+	h.sessEngine = e
+}
+
+// SetReefSessionIO injects the .reefsession import/export helper (A4). When
+// set, GET /api/v2/sessions/{key}/export and POST /api/v2/sessions/import are
+// enabled.
+func (h *Handler) SetReefSessionIO(io *ReefSessionIO) {
+	h.reefIO = io
+}
+
+// SetChatStore injects a different ChatStore backend (e.g. the seahorse-backed
+// SeahorseChatStore for chatroom persistence). Default is MemoryChatStore.
+func (h *Handler) SetChatStore(store ChatStore) {
+	if store != nil {
+		h.chatStore = store
+	}
+}
+
+// SetUIChannel injects the in-process UI channel so newly created sessions can
+// register their canonical sk_v1_ session key (P1-4 key consistency). When nil,
+// session creation still works and the agent derives the session key from the
+// session scope.
+func (h *Handler) SetUIChannel(ch *channelui.UIChannel) {
+	h.uiChannel = ch
+}
+
 // EventBus exposes the event bus for external publishers.
 func (h *Handler) EventBus() *EventBus {
 	return h.eventBus
@@ -203,7 +330,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/ui", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/ui/", http.StatusMovedPermanently)
 	})
-	mux.Handle("/ui/", http.StripPrefix("/ui", http.FileServerFS(subFS)))
+	mux.Handle("/ui/", http.StripPrefix("/ui", cacheControl(http.FileServerFS(subFS))))
 	mux.HandleFunc("/api/v2/status", h.handleV2Status)
 	mux.HandleFunc("/api/v2/tasks", h.handleV2Tasks)
 	mux.HandleFunc("/api/v2/clients", h.handleV2Clients)
@@ -221,6 +348,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 
 	// Wave 1.4: Task decomposition routes
 	mux.HandleFunc("/api/v2/tasks/", h.routeV2TaskSub)
+
+	// 前端 web/frontend/src/api/reef.ts 的 BASE 是 /api/reef，而服务端只有 /api/v2/*。
+	// 缺这一层时请求 404 返回纯文本，前端 JSON.parse 抛
+	// "Unexpected non-whitespace character after JSON at position 4"。
+	h.registerReefCompat(mux)
+
+	// Stage A2: Session management API
+	mux.HandleFunc("/api/v2/sessions", h.routeV2Sessions)
+	mux.HandleFunc("/api/v2/sessions/", h.routeV2SessionSub)
 
 	// Wave 1.5 + 1.6: Evolution, Activity, Config, Hermes, Logs
 	h.RegisterV2Routes(mux)
@@ -338,7 +474,9 @@ func (h *Handler) handleV2Tasks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	allTasks := h.scheduler.TasksSnapshot()
-	var filtered []V2TaskResponse
+	// Pre-size with a non-nil empty slice so that an empty result JSON-encodes
+	// as "tasks":[] instead of "tasks":null (frontend null-defence fix).
+	filtered := make([]V2TaskResponse, 0, len(allTasks))
 	for _, t := range allTasks {
 		if filterStatus != "" && string(t.Status) != filterStatus {
 			continue
@@ -938,6 +1076,29 @@ func (h *Handler) handleV2ChatroomMessages(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	// C1: cursor pagination. When a `before` cursor is supplied, ask the
+	// store for messages older than that ID without loading the full history
+	// (GetMessages ... before), keeping the "no full fetch on cursor pages"
+	// performance contract (requirements §6 性能).
+	if before := q.Get("before"); before != "" {
+		page := h.chatStore.MessagesBefore(taskID, before, limit)
+		// P2-1: in the cursor branch `total` is the current page size
+		// (len(page)), NOT the conversation total like the offset/limit branch
+		// below. The frontend decides whether pagination finished by
+		// messages.length (chat.ts / ThreadView.loadEarlier), so it does not
+		// depend on `total`. Keep this documented so future callers don't
+		// misread the field.
+		writeJSON(w, map[string]any{
+			"task_id":  taskID,
+			"messages": page,
+			"total":    len(page),
+			"limit":    limit,
+			"offset":   0,
+			"before":   before,
+		})
+		return
+	}
+
 	allMessages := h.chatStore.Messages(taskID)
 	total := len(allMessages)
 
@@ -967,6 +1128,10 @@ type V2ChatSendRequest struct {
 	SenderType  string `json:"sender_type"`
 	Content     string `json:"content"`
 	ContentType string `json:"content_type"`
+	// SessionID is the UI session id to route the agent turn under. When empty
+	// the handler falls back to using taskID as the chat id (legacy chatroom
+	// behaviour without a UI session).
+	SessionID string `json:"session_id"`
 }
 
 func (h *Handler) handleV2ChatroomSend(w http.ResponseWriter, r *http.Request, taskID string) {
@@ -1010,6 +1175,25 @@ func (h *Handler) handleV2ChatroomSend(w http.ResponseWriter, r *http.Request, t
 		Type: "chatroom_message",
 		Data: msg,
 	})
+
+	// Trigger agent execution for UI sessions (架构 6.2): the message is
+	// published as an inbound turn on the UI channel so the Manager routes it
+	// to a client and the reply flows back through Send()/the bridge layer.
+	// A missing/inactive UI channel must not block the message from being
+	// persisted and returned — log and continue.
+	if h.uiChannel != nil {
+		chatID := req.SessionID
+		if chatID == "" {
+			chatID = taskID
+		}
+		if err := h.uiChannel.SendInbound(r.Context(), chatID, req.Content, taskID); err != nil {
+			h.logger.Warn("ui chatroom send: SendInbound failed",
+				"task_id", taskID,
+				"chat_id", chatID,
+				"error", err.Error(),
+			)
+		}
+	}
 
 	writeJSON(w, msg)
 }

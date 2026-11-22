@@ -1,5 +1,5 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { ReefStatus } from "@/api/reef"
+import type { ReefStatus } from "@/api/reef"
 import { IconClock, IconPlayerPlay, IconCheck, IconX, IconPlugConnected } from "@tabler/icons-react"
 
 const stats = [

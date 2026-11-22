@@ -1,4 +1,4 @@
-import { ReefClient } from "@/api/reef"
+import type { ReefClient } from "@/api/reef"
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 

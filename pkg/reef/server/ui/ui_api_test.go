@@ -58,10 +58,16 @@ type mockEvolutionHub struct {
 	rejectErr  error
 }
 
-func (m *mockEvolutionHub) Genes() []GeneResponse           { return m.genes }
-func (m *mockEvolutionHub) ApproveGene(id string) error    { m.approved = append(m.approved, id); return m.approveErr }
-func (m *mockEvolutionHub) RejectGene(id string, _ string) error { m.rejected = append(m.rejected, id); return m.rejectErr }
-func (m *mockEvolutionHub) Strategy() EvolutionStrategyResponse      { return m.strategy }
+func (m *mockEvolutionHub) Genes() []GeneResponse { return m.genes }
+func (m *mockEvolutionHub) ApproveGene(id string) error {
+	m.approved = append(m.approved, id)
+	return m.approveErr
+}
+func (m *mockEvolutionHub) RejectGene(id string, _ string) error {
+	m.rejected = append(m.rejected, id)
+	return m.rejectErr
+}
+func (m *mockEvolutionHub) Strategy() EvolutionStrategyResponse { return m.strategy }
 func (m *mockEvolutionHub) SetStrategy(s string) error {
 	m.strategy.Strategy = s
 	return nil
@@ -811,6 +817,170 @@ func TestMemoryChatStore_CopySemantics(t *testing.T) {
 	msgs2 := store.Messages("t-1")
 	if msgs2[0].Content != "original" {
 		t.Errorf("copy semantics broken: got %s, want original", msgs2[0].Content)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Tests: Cursor pagination (C1)
+// ---------------------------------------------------------------------------
+
+func TestMemoryChatStore_MessagesBefore(t *testing.T) {
+	store := NewMemoryChatStore()
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("m%d", i)
+		store.Send("t-1", ChatMessage{ID: id, TaskID: "t-1", Content: "c-" + id, SenderType: "user"})
+	}
+
+	cases := []struct {
+		name     string
+		beforeID string
+		limit    int
+		want     []string
+	}{
+		{
+			name:     "cursor mid: returns limit messages strictly before it",
+			beforeID: "m5",
+			limit:    2,
+			want:     []string{"m3", "m4"},
+		},
+		{
+			name:     "cursor at start: returns nothing before it",
+			beforeID: "m0",
+			limit:    3,
+			want:     nil,
+		},
+		{
+			name:     "cursor beyond history start: returns all available",
+			beforeID: "m2",
+			limit:    5,
+			want:     []string{"m0", "m1"},
+		},
+		{
+			name:     "empty cursor: returns first limit messages",
+			beforeID: "",
+			limit:    3,
+			want:     []string{"m0", "m1", "m2"},
+		},
+		{
+			name:     "unknown cursor: returns empty",
+			beforeID: "missing",
+			limit:    3,
+			want:     nil,
+		},
+		{
+			name:     "zero limit: returns empty",
+			beforeID: "m5",
+			limit:    0,
+			want:     nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := store.MessagesBefore("t-1", tc.beforeID, tc.limit)
+			ids := make([]string, 0, len(got))
+			for _, m := range got {
+				ids = append(ids, m.ID)
+			}
+			if len(ids) != len(tc.want) {
+				t.Fatalf("got %d messages (%v), want %d (%v)", len(ids), ids, len(tc.want), tc.want)
+			}
+			for i := range ids {
+				if ids[i] != tc.want[i] {
+					t.Fatalf("message[%d] = %s, want %s (full: %v)", i, ids[i], tc.want[i], ids)
+				}
+			}
+		})
+	}
+
+	// Other task must not leak into the cursor query.
+	if got := store.MessagesBefore("other", "m5", 3); len(got) != 0 {
+		t.Errorf("expected no messages for other task, got %v", got)
+	}
+}
+
+func TestV2ChatroomMessages_BeforeCursor(t *testing.T) {
+	h, _, _ := newTestSetup()
+	mux := newTestMux(h)
+
+	// Seed 6 messages with stable IDs.
+	for i := 0; i < 6; i++ {
+		h.chatStore.Send("t-1", ChatMessage{
+			ID:         fmt.Sprintf("msg-%d", i),
+			TaskID:     "t-1",
+			Sender:     "user",
+			SenderType: "user",
+			Content:    fmt.Sprintf("content-%d", i),
+			Timestamp:  time.Now(),
+		})
+	}
+
+	// before=msg-4&limit=2 → strictly before msg-4: [msg-2, msg-3]
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/chatroom/t-1?before=msg-4&limit=2", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("bad response: %v", err)
+	}
+	msgs := resp["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	first := msgs[0].(map[string]any)
+	if first["id"] != "msg-2" {
+		t.Errorf("first message id = %v, want msg-2", first["id"])
+	}
+	last := msgs[1].(map[string]any)
+	if last["id"] != "msg-3" {
+		t.Errorf("last message id = %v, want msg-3", last["id"])
+	}
+	if resp["before"] != "msg-4" {
+		t.Errorf("before echo = %v, want msg-4", resp["before"])
+	}
+}
+
+func TestV2ChatroomMessages_OffsetUnchanged(t *testing.T) {
+	// Regression: without a `before` cursor the legacy offset/limit path must
+	// keep working unchanged.
+	h, _, _ := newTestSetup()
+	mux := newTestMux(h)
+
+	for i := 0; i < 6; i++ {
+		h.chatStore.Send("t-1", ChatMessage{
+			ID:         fmt.Sprintf("msg-%d", i),
+			TaskID:     "t-1",
+			Sender:     "user",
+			SenderType: "user",
+			Content:    fmt.Sprintf("content-%d", i),
+			Timestamp:  time.Now(),
+		})
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/chatroom/t-1?offset=2&limit=2", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("bad response: %v", err)
+	}
+	msgs := resp["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	first := msgs[0].(map[string]any)
+	if first["id"] != "msg-2" {
+		t.Errorf("first message id = %v, want msg-2", first["id"])
 	}
 }
 

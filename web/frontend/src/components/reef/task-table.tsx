@@ -1,5 +1,5 @@
 import { Badge } from "@/components/ui/badge"
-import { ReefTask } from "@/api/reef"
+import type { ReefTask } from "@/api/reef"
 import { cn } from "@/lib/utils"
 
 const STATUS_STYLES: Record<string, string> = {

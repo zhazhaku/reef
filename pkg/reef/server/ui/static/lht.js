@@ -11,8 +11,10 @@ const LHT = (function() {
 
   // ─── State ────────────────────────────────────────────
   let currentGoalID = null;
+  let currentDetail = null;  // cached detail for reviews / SSE refresh
   let tasks = [];
   let sseUnsub = null;
+  let pollTimer = null;
 
   // ─── State badge config ───────────────────────────────
   const STATE_BADGES = {
@@ -56,6 +58,7 @@ const LHT = (function() {
   function hide() {
     document.getElementById('lht-app').style.display = 'none';
     if (sseUnsub) { sseUnsub(); sseUnsub = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   }
 
   // ─── List Page ────────────────────────────────────────
@@ -70,11 +73,11 @@ const LHT = (function() {
     try {
       const resp = await fetch('/api/v2/lht/list');
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      tasks = await resp.json();
+      const data = await resp.json();
+      tasks = (data && data.tasks) || [];
       renderCards();
     } catch (err) {
-      console.warn('[LHT] list fetch failed, using mock:', err.message);
-      // Fallback: show empty state
+      console.warn('[LHT] list fetch failed:', err.message);
       tasks = [];
       renderCards();
     }
@@ -136,14 +139,15 @@ const LHT = (function() {
     try {
       const resp = await fetch('/api/v2/lht/' + goalID);
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const detail = await resp.json();
-      renderDetail(detail);
+      currentDetail = await resp.json();
+      renderDetail(currentDetail);
+      renderReviews(currentDetail.reviews || []);
     } catch (err) {
       console.warn('[LHT] detail fetch failed:', err.message);
+      currentDetail = null;
     }
 
     fetchLogs();
-    fetchReview();
     subscribeSSE(goalID);
     updateControlButtons();
   }
@@ -151,9 +155,25 @@ const LHT = (function() {
   function renderDetail(detail) {
     if (!detail) return;
 
-    document.getElementById('lht-detail-title').textContent = detail.description || detail.goal_id;
+    // API 返回嵌套结构 {goal, plan, budget, reviews}；解包为扁平访问
+    const goal = detail.goal || {};
+    const plan = detail.plan || {};
+    const budget = detail.budget || {};
+    detail = {
+      goal_id: goal.goal_id,
+      description: goal.description,
+      state: goal.state,
+      created_at: goal.created_at,
+      updated_at: goal.updated_at,
+      tasks: plan.tasks || [],
+      used_rounds: budget.used_rounds,
+      max_rounds: budget.max_rounds,
+      artifacts: detail.artifacts || []
+    };
 
-    const badge = STATE_BADGES[detail.state] || { cls: 'badge-default', icon: '❓', label: detail.state };
+    document.getElementById('lht-detail-title').textContent = detail.description || detail.goal_id || '任务详情';
+
+    const badge = STATE_BADGES[detail.state] || { cls: 'badge-default', icon: '❓', label: detail.state || '未知' };
     document.getElementById('lht-detail-state').className = 'lht-badge ' + badge.cls;
     document.getElementById('lht-detail-state').textContent = badge.icon + ' ' + badge.label;
 
@@ -162,6 +182,7 @@ const LHT = (function() {
       '预算: ' + (detail.used_rounds || 0) + '/' + (detail.max_rounds || '∞') + ' 轮';
 
     // Render steps
+    const stepsContainer = document.getElementById('lht-steps-list');
     if (detail.tasks && detail.tasks.length > 0) {
       const stepsHtml = detail.tasks.map((t, i) => {
         const status = t.state === 'COMPLETED' ? '✅' :
@@ -173,10 +194,28 @@ const LHT = (function() {
           <span class="lht-step-desc">${escHtml(t.description || 'Task ' + (i+1))}</span>
         </div>`;
       }).join('');
-      document.getElementById('lht-steps-list').innerHTML = stepsHtml;
+      stepsContainer.innerHTML = stepsHtml;
+    } else {
+      stepsContainer.innerHTML = '<div class="lht-empty">暂无执行步骤（任务尚未进入 PLANNING / EXECUTING）</div>';
     }
 
+    renderArtifacts(detail.artifacts);
     updateControlButtons();
+  }
+
+  function renderArtifacts(artifacts) {
+    const container = document.getElementById('lht-artifacts-list');
+    if (!container) return;
+    if (!artifacts || artifacts.length === 0) {
+      container.innerHTML = '<div class="lht-empty">暂无工件</div>';
+      return;
+    }
+    container.innerHTML = artifacts.map(a => `
+      <div class="lht-artifact-item">
+        <span class="lht-artifact-icon">📄</span>
+        <a href="/api/v2/lht/artifacts/${encodeURIComponent(a.name)}" target="_blank" class="lht-artifact-link">${escHtml(a.name)}</a>
+        <span class="lht-artifact-meta">${a.size ? (a.size + ' B') : ''}${a.modified ? ' · ' + new Date(a.modified).toLocaleString() : ''}</span>
+      </div>`).join('');
   }
 
   async function fetchLogs() {
@@ -184,8 +223,9 @@ const LHT = (function() {
     try {
       const resp = await fetch('/api/v2/lht/' + currentGoalID + '/logs');
       if (!resp.ok) return;
-      const logs = await resp.json();
-      if (logs && logs.length > 0) {
+      const data = await resp.json();
+      const logs = (data && data.entries) || [];
+      if (logs.length > 0) {
         renderLogs(logs);
       }
     } catch (e) { /* API may not be ready */ }
@@ -217,20 +257,12 @@ const LHT = (function() {
     container.scrollTop = container.scrollHeight;
   }
 
-  async function fetchReview() {
-    if (!currentGoalID) return;
-    try {
-      const resp = await fetch('/api/v2/lht/' + currentGoalID + '/review');
-      if (!resp.ok) return;
-      const reviews = await resp.json();
-      if (reviews && reviews.length > 0) {
-        renderReviews(reviews);
-      }
-    } catch (e) { /* API may not be ready */ }
-  }
-
   function renderReviews(reviews) {
     const container = document.getElementById('lht-review-content');
+    if (!reviews || reviews.length === 0) {
+      container.innerHTML = '<div class="lht-empty">暂无评审记录</div>';
+      return;
+    }
     container.innerHTML = reviews.map(r => `
       <div class="lht-review-card">
         <div class="lht-review-header">
@@ -250,24 +282,57 @@ const LHT = (function() {
   // ─── SSE ──────────────────────────────────────────────
   function subscribeSSE(goalID) {
     if (sseUnsub) sseUnsub();
-    if (typeof Reef === 'undefined' || !Reef.EventBus) {
-      // SSE not available yet, poll instead
-      return;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+
+    // Use EventSource for real-time SSE from /api/v2/events
+    try {
+      const es = new EventSource('/api/v2/events');
+      const onLHTEvent = function(e) {
+        try {
+          const data = JSON.parse(e.data);
+          if (data.goal_id !== goalID) return;
+          if (data.type === 'lht_state') {
+            updateState(data);
+          } else if (data.type === 'lht_log') {
+            appendLog(data);
+          } else if (data.type === 'lht_milestone') {
+            appendLog({ message: '里程碑: ' + (data.message || ''), level: 'milestone' });
+          } else {
+            // Generic lht_state event without type field
+            updateState(data);
+          }
+        } catch (err) { /* ignore malformed events */ }
+      };
+      es.addEventListener('lht_state', onLHTEvent);
+      es.addEventListener('lht_log', onLHTEvent);
+      es.addEventListener('lht_milestone', onLHTEvent);
+
+      sseUnsub = function() {
+        es.close();
+      };
+    } catch (e) {
+      // EventSource not supported (unlikely), will fall back to polling below
     }
-    sseUnsub = Reef.EventBus.on(/^lht_/, function(event) {
-      if (event.goal_id !== goalID) return;
-      switch (event.type) {
-        case 'lht_state':
-          updateState(event);
-          break;
-        case 'lht_log':
-          appendLog(event);
-          break;
-        case 'lht_milestone':
-          appendLog({ message: '🏁 里程碑: ' + event.message, level: 'milestone' });
-          break;
+
+    // Polling fallback (every 5 seconds) — ensures UI refreshes
+    // even if SSE events are not yet bridged on the backend.
+    pollTimer = setInterval(function() {
+      if (!currentGoalID && goalID) return; // detail closed
+      if (currentGoalID) {
+        fetch('/api/v2/lht/' + currentGoalID)
+          .then(function(r) { return r.json(); })
+          .then(function(d) {
+            if (d) {
+              currentDetail = d;
+              renderDetail(d);
+              renderReviews(d.reviews || []);
+            }
+          })
+          .catch(function() {});
+      } else {
+        fetchList();
       }
-    });
+    }, 5000);
   }
 
   function updateState(event) {
@@ -279,9 +344,15 @@ const LHT = (function() {
     updateControlButtons();
     // Refresh detail view
     fetch('/api/v2/lht/' + currentGoalID)
-      .then(r => r.json())
-      .then(d => { if (d) renderDetail(d); })
-      .catch(() => {});
+      .then(function(r) { return r.json(); })
+      .then(function(d) {
+        if (d) {
+          currentDetail = d;
+          renderDetail(d);
+          renderReviews(d.reviews || []);
+        }
+      })
+      .catch(function() {});
   }
 
   // ─── Control Actions ──────────────────────────────────

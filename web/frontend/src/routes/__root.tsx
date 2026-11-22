@@ -44,6 +44,13 @@ const RootLayout = () => {
         }
       })
       .catch((err: unknown) => {
+        // 404 means this deployment simply has no launcher auth service (the
+        // plain reef server does not implement /api/auth/*). Treat it as "no
+        // auth configured" and stay silent instead of showing an error banner
+        // on every page load.
+        if (err instanceof Error && /^status 404$/.test(err.message)) {
+          return
+        }
         // On 401/403, redirect to login — the session is invalid.
         // On 5xx (e.g. 503 when the auth store is unavailable) or network errors,
         // do NOT redirect: a subsequent successful login would loop straight back here.

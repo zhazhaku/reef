@@ -745,6 +745,7 @@
   "reef": {
     "overview": "Reef 集群",
     "tasks": "任务",
+    "board": "白板",
     "clients": "客户端",
     "loadError": "加载集群数据失败",
     "refresh": "刷新",

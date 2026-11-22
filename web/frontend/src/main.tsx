@@ -10,8 +10,15 @@ import { routeTree } from "./routeTree.gen"
 
 const queryClient = new QueryClient()
 
+// TanStack Router matches against location.pathname, which under /ui/dist/
+// is "/ui/dist/reef/board", not "/reef/board". Without a matching basepath
+// every route falls through to the not-found component.
+// import.meta.env.BASE_URL is the vite `base` ("/ui/dist/" in build, "/" in dev).
+const basepath = import.meta.env.BASE_URL.replace(/\/$/, "") || "/"
+
 const router = createRouter({
   routeTree,
+  basepath,
   context: {
     queryClient,
   },

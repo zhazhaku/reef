@@ -29,7 +29,8 @@ var ReefApp = (function() {
         '/hermes': 'hermes',
         '/config': 'config',
         '/monitoring': 'monitoring',
-        '/activity': 'activity'
+        '/activity': 'activity',
+        '/lht': 'lht'
     };
 
     function init() {
@@ -72,7 +73,8 @@ var ReefApp = (function() {
                 'clients': 'Clients', 'clientDetail': 'Client Detail', 'tasks': 'Tasks',
                 'taskSubmit': 'Submit Task', 'taskDecompose': 'Task Decomposition',
                 'evolution': 'Evolution', 'hermes': 'Hermes Configuration',
-                'config': 'System Configuration', 'monitoring': 'Monitoring', 'activity': 'Activity'
+                'config': 'System Configuration', 'monitoring': 'Monitoring', 'activity': 'Activity',
+                'lht': '长程任务'
             };
             breadcrumb.textContent = titles[page] || 'Dashboard';
         }
@@ -86,7 +88,15 @@ var ReefApp = (function() {
         if (!content) return;
         content.innerHTML = '';
 
+        // Hide LHT panel when navigating to non-lht pages
+        if (page !== 'lht' && typeof LHT !== 'undefined' && LHT.hide) {
+            try { LHT.hide(); } catch (e) {}
+        }
+
         switch (page) {
+            case 'lht':
+                if (typeof LHT !== 'undefined' && LHT.show) LHT.show();
+                break;
             case 'dashboard':
                 if (typeof ReefDashboard !== 'undefined') ReefDashboard.render(content);
                 break;

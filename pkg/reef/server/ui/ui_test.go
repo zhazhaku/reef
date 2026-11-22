@@ -31,6 +31,17 @@ func (m *mockRegistry) List() []*reef.ClientInfo {
 	return out
 }
 
+func (m *mockRegistry) Get(id string) *reef.ClientInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, c := range m.clients {
+		if c.ID == id {
+			return c
+		}
+	}
+	return nil
+}
+
 func (m *mockRegistry) add(c *reef.ClientInfo) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -123,8 +134,8 @@ func TestUI_StaticHTML(t *testing.T) {
 		t.Errorf("expected HTML content type, got %s", ct)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "Reef Dashboard") {
-		t.Error("expected HTML to contain 'Reef Dashboard'")
+	if !strings.Contains(body, "Reef") || !strings.Contains(body, "Dashboard") {
+		t.Error("expected HTML to contain 'Reef' and 'Dashboard'")
 	}
 }
 

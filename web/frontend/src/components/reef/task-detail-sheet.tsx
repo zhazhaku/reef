@@ -1,4 +1,4 @@
-import { ReefTask } from "@/api/reef"
+import type { ReefTask } from "@/api/reef"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
