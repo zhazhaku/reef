@@ -25,6 +25,15 @@ func (p *Pipeline) CallLLM(
 	exec *turnExecution,
 	iteration int,
 ) (Control, error) {
+	// 预算入口闸：已到/超上限就一个字节都不再发出去。
+	//
+	// 放在函数最顶上 —— 早于任何 p.al / ts / exec 的解引用。这样「已超限时
+	// 连请求都构造不出来」是结构性保证而不是约定（T6 用 nil ts/exec 验证：
+	// 能返回 ErrBudgetExceeded 且不 panic，就说明它真的没往下走）。
+	if budget := budgetFromAny(ctx, turnCtx); budget != nil && budget.Exhausted() {
+		return ControlBreak, fmt.Errorf("%w: used=%d limit=%d (pre-call)",
+			ErrBudgetExceeded, budget.Used(), budget.Limit)
+	}
 	al := p.al
 	maxMediaSize := p.Cfg.Agents.Defaults.GetMaxMediaSize()
 
@@ -126,15 +135,16 @@ func (p *Pipeline) CallLLM(
 
 	logger.DebugCF("agent", "LLM request",
 		map[string]any{
-			"agent_id":          ts.agent.ID,
-			"turn_id":           ts.turnID,
-			"iteration":         iteration,
-			"model":             exec.llmModel,
-			"messages_count":    len(exec.callMessages),
-			"tools_count":       len(exec.providerToolDefs),
-			"max_tokens":        ts.agent.MaxTokens,
-			"temperature":       ts.agent.Temperature,
-			"system_prompt_len": len(exec.callMessages[0].Content),
+			"agent_id":           ts.agent.ID,
+			"turn_id":            ts.turnID,
+			"iteration":          iteration,
+			"model":              exec.llmModel,
+			"messages_count":     len(exec.callMessages),
+			"tools_count":        len(exec.providerToolDefs),
+			"max_tokens":         ts.agent.MaxTokens,
+			"temperature":        ts.agent.Temperature,
+			"system_prompt_len":  len(exec.callMessages[0].Content),
+			"system_prompt_sha8": shortHash(exec.callMessages[0].Content),
 		})
 	logger.DebugCF("agent", "Full LLM request",
 		map[string]any{
@@ -425,6 +435,27 @@ func (p *Pipeline) CallLLM(
 		return ControlBreak, fmt.Errorf("LLM call failed after retries: %w", err)
 	}
 
+	// 预算扣费：拿到 usage 之后、返回内容之前。
+	//
+	// Charge 内部是「先记账再判断」：超限那一次的 token 也真花掉了，必须
+	// 计入（T5 锁这条）。同时超限时立刻返回 ErrBudgetExceeded —— 那一次
+	// 响应虽然拿到了，但预算已破，继续往下走（工具调用/下一轮）就是继续烧钱。
+	if budget := budgetFromAny(ctx, turnCtx); budget != nil && exec.response != nil && exec.response.Usage != nil {
+		allowed, used, warn := budget.Charge(int64(exec.response.Usage.TotalTokens))
+		if warn {
+			logger.WarnCF("agent", "budget warning: 95% consumed", map[string]any{
+				"used":     used,
+				"limit":    budget.Limit,
+				"agent_id": ts.agent.ID,
+				"turn_id":  ts.turnID,
+			})
+		}
+		if !allowed {
+			return ControlBreak, fmt.Errorf("%w: used=%d limit=%d",
+				ErrBudgetExceeded, used, budget.Limit)
+		}
+	}
+
 	// Repetition loop guard: detect when the LLM gets stuck in a degenerate
 	// repetition loop that consumes context budget without producing useful output.
 	// Caused by the model entering a toxic repetition state (e.g. 50+ copies of
@@ -494,6 +525,7 @@ func (p *Pipeline) CallLLM(
 			reasoningContent,
 			ts.channel,
 			ts.chatID,
+			ts.sessionKey,
 		)
 	}
 	al.emitEvent(
@@ -520,6 +552,15 @@ func (p *Pipeline) CallLLM(
 		llmResponseFields["prompt_tokens"] = exec.response.Usage.PromptTokens
 		llmResponseFields["completion_tokens"] = exec.response.Usage.CompletionTokens
 		llmResponseFields["total_tokens"] = exec.response.Usage.TotalTokens
+		hit := exec.response.Usage.PromptCacheHitTokens
+		miss := exec.response.Usage.PromptCacheMissTokens
+		if hit > 0 || miss > 0 {
+			llmResponseFields["cache_hit_tokens"] = hit
+			llmResponseFields["cache_miss_tokens"] = miss
+			if denom := hit + miss; denom > 0 {
+				llmResponseFields["cache_hit_rate"] = float64(hit) / float64(denom)
+			}
+		}
 	}
 	llmResponseFields["latency_ms"] = time.Since(llmCallStart).Milliseconds()
 	logger.DebugCF("agent", "LLM response", llmResponseFields)
@@ -533,6 +574,17 @@ func (p *Pipeline) CallLLM(
 		tokenBreakdown["api_prompt_tokens"] = exec.response.Usage.PromptTokens
 		tokenBreakdown["api_completion_tokens"] = exec.response.Usage.CompletionTokens
 		tokenBreakdown["api_total_tokens"] = exec.response.Usage.TotalTokens
+		// P0：DeepSeek 自动前缀缓存实测值。供应商不返回时（两者皆 0）不写 key，
+		// 避免把「未提供」混进「命中率 0%」的统计里。
+		hit := exec.response.Usage.PromptCacheHitTokens
+		miss := exec.response.Usage.PromptCacheMissTokens
+		if hit > 0 || miss > 0 {
+			tokenBreakdown["api_cache_hit_tokens"] = hit
+			tokenBreakdown["api_cache_miss_tokens"] = miss
+			if denom := hit + miss; denom > 0 {
+				tokenBreakdown["api_cache_hit_rate"] = float64(hit) / float64(denom)
+			}
+		}
 	}
 	logger.InfoCF("agent", "Token breakdown", tokenBreakdown)
 
@@ -658,6 +710,11 @@ func (p *Pipeline) CallLLM(
 			exec.response.Content,
 			assistantMsg.ToolCalls,
 		)
+	}
+	if ts.channel == "ui" && len(assistantMsg.ToolCalls) > 0 {
+		// UI channel: publish structured tool_calls (VisibleToolCall JSON) so
+		// the UI bridge can emit agent_tool_call steps (阶段 B B1 结构化补齐).
+		al.publishUIToolCalls(turnCtx, ts, assistantMsg.ToolCalls)
 	}
 
 	return ControlToolLoop, nil

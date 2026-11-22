@@ -29,6 +29,17 @@ func (al *AgentLoop) handleCommand(
 		return "", false
 	}
 
+	// LHT command family (/lht ...) — handled by the LHT Engine handler.
+	if al.lhtHandler != nil {
+		if cmdName, ok := commands.CommandName(msg.Content); ok && cmdName == "lht" {
+			reply, err := al.lhtHandler.Handle(msg.Content, msg.Channel, msg.ChatID)
+			if err != nil {
+				return fmt.Sprintf("LHT 命令错误: %v", err), true
+			}
+			return reply, true
+		}
+	}
+
 	if matched, handled, reply := al.applyExplicitSkillCommand(msg.Content, agent, opts); matched {
 		return reply, handled
 	}
@@ -356,10 +367,33 @@ func (al *AgentLoop) buildCommandsRuntime(
 	// Wire AutoLoop Orchestrator callbacks if the orchestrator is present
 	if al.orchestrator != nil {
 		orch := al.orchestrator
+
+		// Wire the ProcessFunc to route queued instructions through the
+		// AgentLoop's LLM processing pipeline (same as direct messages).
+		// The ORIGINAL channel/chatID from the queued task is carried via
+		// context so the result is delivered back to the submitting user,
+		// not a hardcoded "cli"/"auto" placeholder.
+		orch.ProcessFunc = func(ctx context.Context, instruction string) (string, error) {
+			channel := ChannelFromContext(ctx)
+			if channel == "" {
+				channel = "cli"
+			}
+			chatID := ChatIDFromContext(ctx)
+			if chatID == "" {
+				chatID = "auto"
+			}
+			return al.ProcessDirectWithChannel(ctx, instruction, "auto-task", channel, chatID)
+		}
+
+		// Wire OnResult to send execution results back to the user's chat.
+		orch.OnResult = func(channel, chatID, result string) {
+			al.sendModeSwitchReply(channel, chatID, result)
+		}
+
 		rt.GetAutoStatus = func() interface{} {
 			return orch.Status()
 		}
-		rt.SetAutoMode = func(mode string) (string, error) {
+		rt.SetAutoMode = func(channel, chatID, mode string) (string, error) {
 			var targetMode ConversationMode
 			switch mode {
 			case "auto":
@@ -372,6 +406,11 @@ func (al *AgentLoop) buildCommandsRuntime(
 				targetMode = ModeHermes
 			default:
 				return "", fmt.Errorf("unknown mode: %s", mode)
+			}
+			// Persist to modeStore so the mode survives restarts
+			convID := channel + ":" + chatID
+			if err := al.modeStore.SetMode(ctx, convID, targetMode); err != nil {
+				return "", fmt.Errorf("persist mode: %w", err)
 			}
 			prev := orch.GetMode()
 			_ = orch.SetMode(targetMode) // SetMode returns prev, we already have it
@@ -403,8 +442,8 @@ func (al *AgentLoop) buildCommandsRuntime(
 				MaxClients:  5,
 			})
 		}
-		rt.EnqueueAutoMessage = func(instruction string) {
-			orch.EnqueueMessage(instruction)
+		rt.EnqueueAutoMessage = func(channel, chatID, instruction string) {
+			orch.EnqueueMessage(channel, chatID, instruction)
 		}
 		rt.RunAutoStep = func() {
 			// Trigger one manual queue process step

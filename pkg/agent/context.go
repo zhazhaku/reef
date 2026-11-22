@@ -21,6 +21,22 @@ import (
 	"github.com/zhazhaku/reef/pkg/skills"
 )
 
+// memoryInSystemPrompt controls whether long-term memory is embedded in the
+// static system prefix.
+//
+// When false (R2 default), memory is injected as a trailing user message in
+// BuildMessagesFromPrompt, so that a write to MEMORY.md only invalidates that
+// single message instead of the cached system+history prefix.
+//
+// Declared as a var (not a const) purely so the rollback tests can exercise
+// both branches in-process; production code never writes it. To roll back to
+// R1 behaviour, change the initialiser to true and rebuild.
+var memoryInSystemPrompt = false
+
+// memoryMessageMarker prefixes the injected memory message so that stale
+// copies can be identified and dropped from conversation history.
+const memoryMessageMarker = "[MEMORY_CONTEXT]"
+
 type ContextBuilder struct {
 	workspace      string
 	skillsLoader   *skills.SkillsLoader
@@ -237,19 +253,26 @@ The following skills extend your capabilities. To use a skill, read its SKILL.md
 		})
 	}
 
-	// Memory context
-	memoryContext := cb.memory.GetMemoryContext()
-	if memoryContext != "" {
-		add(PromptPart{
-			ID:      "context.memory",
-			Layer:   PromptLayerContext,
-			Slot:    PromptSlotMemory,
-			Source:  PromptSource{ID: PromptSourceMemory, Name: "memory:workspace"},
-			Title:   "memory",
-			Content: "# Memory\n\n" + memoryContext,
-			Stable:  true,
-			Cache:   PromptCacheEphemeral,
-		})
+	// Memory context.
+	//
+	// R2/B: by default long-term memory is NOT part of the static system
+	// prefix any more — it is injected as a trailing user message in
+	// BuildMessagesFromPrompt. Keeping this branch behind a switch means the
+	// R1 behaviour stays one flag away.
+	if memoryInSystemPrompt {
+		memoryContext := cb.memory.GetMemoryContext()
+		if memoryContext != "" {
+			add(PromptPart{
+				ID:      "context.memory",
+				Layer:   PromptLayerContext,
+				Slot:    PromptSlotMemory,
+				Source:  PromptSource{ID: PromptSourceMemory, Name: "memory:workspace"},
+				Title:   "memory",
+				Content: "# Memory\n\n" + memoryContext,
+				Stable:  true,
+				Cache:   PromptCacheEphemeral,
+			})
+		}
 	}
 
 	// Multi-Message Sending (if enabled)
@@ -762,11 +785,13 @@ func (cb *ContextBuilder) BuildMessagesFromPrompt(req PromptBuildRequest) []prov
 
 	logger.DebugCF("agent", "System prompt built",
 		map[string]any{
-			"static_chars":  len(staticSystemPrompt),
-			"dynamic_chars": len(dynamicCtx),
-			"has_summary":   req.Summary != "",
-			"overlays":      len(req.Overlays),
-			"cached":        true,
+			"static_chars":            len(staticSystemPrompt),
+			"static_sha8":             shortHash(staticSystemPrompt),
+			"dynamic_chars":           len(dynamicCtx),
+			"has_summary":             req.Summary != "",
+			"overlays":                len(req.Overlays),
+			"memory_in_system_prompt": memoryInSystemPrompt,
+			"cached":                  true,
 		})
 
 	// 1. Stable system message: pure static prefix → DeepSeek will cache this!
@@ -779,6 +804,32 @@ func (cb *ContextBuilder) BuildMessagesFromPrompt(req PromptBuildRequest) []prov
 	// 2. Conversation history
 	history := sanitizeHistoryForProvider(req.History)
 	messages = append(messages, history...)
+
+	// R2/A: prefix observability. static_sha8 (in "System prompt built")
+	// answers "did the cached system prefix change?"; history_sha8 answers the
+	// same question for the history prefix. Before R2 both were invisible:
+	// R1 truncates MEMORY.md to a fixed 160 KiB budget, so system_prompt_len is
+	// constant even when the *content* changes.
+	logger.DebugCF("agent", "Prompt prefix hashes",
+		map[string]any{
+			"static_sha8":   shortHash(staticSystemPrompt),
+			"static_chars":  len(staticSystemPrompt),
+			"history_len":   len(history),
+			"history_sha8":  shortHashMessages(history),
+			"history_chars": totalContentChars(history),
+		})
+
+	// R2/B: inject long-term memory as a trailing user message, i.e. OUTSIDE
+	// the cached system+history prefix. Replaced every turn; historical copies
+	// are stripped in sanitizeHistoryForProvider so they cannot accumulate.
+	if !memoryInSystemPrompt {
+		if mem := cb.memory.GetMemoryContext(); mem != "" {
+			messages = append(messages, providers.Message{
+				Role:    "user",
+				Content: memoryMessageMarker + "\n# Memory\n\n" + mem,
+			})
+		}
+	}
 
 	// 3. Current user message with dynamic context APPENDED at the end.
 	userContent := req.CurrentMessage
@@ -830,6 +881,21 @@ func sanitizeHistoryForProvider(history []providers.Message) []providers.Message
 	// Fast pre-pass: trim leading orphan tool-call pairs so the main loop
 	// starts from a clean prefix. This avoids dozens of "Dropping" debug
 	// log lines and the associated per-message switch/case overhead.
+	// R2/B: drop stale injected memory messages FIRST — deliberately before
+	// TrimLeadingOrphans. Order matters: if a memory message ever sat between
+	// an assistant(tool_calls) message and its tool results, trimming orphans
+	// first could discard the tool side and break the tool chain. Stripping
+	// the memory message first keeps assistant -> tool adjacency intact.
+	var droppedMemory int
+	history, droppedMemory = stripMemoryMessages(history)
+	if droppedMemory > 0 {
+		logger.DebugCF("agent", "Sanitized history: dropped memory messages",
+			map[string]any{"dropped_memory": droppedMemory, "history_len": len(history)})
+	}
+	if len(history) == 0 {
+		return history
+	}
+
 	history = messageutil.TrimLeadingOrphans(history)
 	if len(history) == 0 {
 		return history
@@ -1115,4 +1181,34 @@ func (cb *ContextBuilder) GetSkillsInfo() map[string]any {
 // Memory returns the agent's MemoryStore for external access (e.g., reflector).
 func (cb *ContextBuilder) Memory() *MemoryStore {
 	return cb.memory
+}
+
+// stripMemoryMessages returns history with every injected memory message
+// (recognised by the "[MEMORY_CONTEXT]" prefix) removed, plus the drop count.
+// Trimming whitespace before the prefix check keeps it robust against a
+// provider that re-serialises the content with leading blank lines.
+func stripMemoryMessages(history []providers.Message) ([]providers.Message, int) {
+	dropped := 0
+	out := make([]providers.Message, 0, len(history))
+	for _, msg := range history {
+		if strings.HasPrefix(strings.TrimSpace(msg.Content), memoryMessageMarker) {
+			dropped++
+			continue
+		}
+		out = append(out, msg)
+	}
+	if dropped == 0 {
+		return history, 0
+	}
+	return out, dropped
+}
+
+// totalContentChars reports the byte length of all message contents, used for
+// the "Prompt prefix hashes" debug line.
+func totalContentChars(msgs []providers.Message) int {
+	n := 0
+	for _, m := range msgs {
+		n += len(m.Content)
+	}
+	return n
 }

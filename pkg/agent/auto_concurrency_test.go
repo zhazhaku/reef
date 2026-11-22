@@ -61,7 +61,7 @@ func TestConcurrentEnqueueAndProcessQueue(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
-			o.EnqueueMessage("task-from-producer")
+			o.EnqueueMessage("test", "test", "task-from-producer")
 			time.Sleep(time.Microsecond)
 		}
 	}()
@@ -202,7 +202,7 @@ func TestConcurrentAllMethods(t *testing.T) {
 		func() { o.Status() },
 		func() { o.Stop() },
 		func() { o.Trigger() },
-		func() { o.EnqueueMessage("concurrent-test") },
+		func() { o.EnqueueMessage("test", "test", "concurrent-test") },
 		func() { o.ProcessQueue() },
 		func() { o.QueueDepth() },
 		func() { o.ListQueue() },
@@ -284,14 +284,14 @@ func TestQueueEdgeCases(t *testing.T) {
 	}
 
 	// 入队空字符串
-	o.EnqueueMessage("")
+	o.EnqueueMessage("test", "test", "")
 	if d := o.QueueDepth(); d != 1 {
 		t.Fatalf("expected depth=1 after empty string, got %d", d)
 	}
 
 	// 入队长字符串（8KB）
 	long := string(make([]byte, 8192))
-	o.EnqueueMessage(long)
+	o.EnqueueMessage("test", "test", long)
 	if d := o.QueueDepth(); d != 2 {
 		t.Fatalf("expected depth=2 after long string, got %d", d)
 	}

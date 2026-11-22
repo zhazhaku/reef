@@ -197,6 +197,10 @@ type turnState struct {
 
 	gracefulInterrupt     bool
 	gracefulInterruptHint string
+
+	// gateInjections 记录本轮 turn 里 Finish Gate 已经回灌过几次，
+	// 用于防止判据本身有误时无限循环（上限 maxGateInjections）。
+	gateInjections int
 	gracefulTerminalUsed  bool
 	hardAbort             bool
 	providerCancel        context.CancelFunc

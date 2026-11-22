@@ -148,13 +148,17 @@ func detectModeCommand(text string) ModeCommand {
 	if strings.HasPrefix(lower, "hermes ") || strings.HasPrefix(lower, "/hermes") {
 		return ModeCmdSwitchToHermes
 	}
-	if strings.HasPrefix(lower, "auto ") || strings.HasPrefix(lower, "/auto") {
+	if strings.HasPrefix(lower, "auto ") {
 		return ModeCmdSwitchToAuto
 	}
-	if strings.HasPrefix(lower, "manual ") || strings.HasPrefix(lower, "/manual") {
+	if strings.HasPrefix(lower, "manual ") {
 		return ModeCmdSwitchToManual
 	}
 
+	// NOTE: We deliberately do NOT match "/auto" or "/manual" prefixes here
+	// because those are CLI subcommand prefixes (/auto mode, /auto run, etc.)
+	// that must be handled by the command handler, not the mode switch.
+	// Only match NL-style prefixes like "auto " or "manual ".
 	return ModeCmdNone
 }
 

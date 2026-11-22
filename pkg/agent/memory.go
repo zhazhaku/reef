@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zhazhaku/reef/pkg/fileutil"
 )
@@ -129,11 +130,79 @@ func (ms *MemoryStore) GetRecentDailyNotes(days int) string {
 	return sb.String()
 }
 
+const (
+	// 注入 system prompt 的长期记忆上限。MEMORY.md 结构为「最新条目在最上面」
+	// （已实测：head 是当天条目，tail 是更早的 Reflection 观测），
+	// 因此超限时保留头部（最新部分），截掉尾部（最旧部分）。
+	memoryLongTermBudgetBytes = 160 * 1024 // 160 KiB
+
+	// 注入 system prompt 的每日笔记合计上限。
+	// ！注意与规格草案相反的一处实测结论：GetRecentDailyNotes(days) 的循环是
+	// for i := range days { time.Now().AddDate(0,0,-i) }，即 i=0 是「今天」，
+	// 拼接顺序是「今天 → 昨天 → 前天」，**最新的在最前**。
+	// 所以这里必须保留头部；若按「日记是追加写、最新在末尾」去保留尾部，
+	// 留下的会是「前天文件的最旧 60KB」，正好丢掉最新的今天段落。
+	memoryDailyBudgetBytes = 60 * 1024 // 60 KiB
+)
+
+// memoryTruncateMark 是截断标记。文案固定，便于日后 grep 与统计。
+const memoryTruncateMark = "\n\n[... 已省略 %d 字节历史内容，超出注入预算 ...]\n\n"
+
+// truncateKeepHead 保留 s 的前 n 字节；被截断时在末尾追加省略标记。
+// 严格按 UTF-8 rune 边界切，不会产生半个汉字。
+func truncateKeepHead(s string, n int) string {
+	if n <= 0 || len(s) <= n {
+		return s
+	}
+	// 先把标记自身占用的字节预留出来，保证「返回值整体」不超过 n，
+	// 否则两段预算加起来会略微超出合计目标（标记约 50-60 字节）。
+	cut := n
+	for i := 0; i < 4; i++ {
+		mark := fmt.Sprintf(memoryTruncateMark, len(s)-cut)
+		if cut+len(mark) <= n {
+			break
+		}
+		cut = n - len(mark)
+		if cut <= 0 {
+			return s
+		}
+	}
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + fmt.Sprintf(memoryTruncateMark, len(s)-cut)
+}
+
+// truncateKeepTail 保留 s 的后 n 字节；被截断时在开头追加省略标记。
+// 严格按 UTF-8 rune 边界切。
+func truncateKeepTail(s string, n int) string {
+	if n <= 0 || len(s) <= n {
+		return s
+	}
+	start := len(s) - n
+	for i := 0; i < 4; i++ {
+		mark := fmt.Sprintf(memoryTruncateMark, start)
+		if (len(s)-start)+len(mark) <= n {
+			break
+		}
+		start = len(s) - (n - len(mark))
+		if start >= len(s) {
+			return s
+		}
+	}
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return fmt.Sprintf(memoryTruncateMark, start) + s[start:]
+}
+
 // GetMemoryContext returns formatted memory context for the agent prompt.
 // Includes long-term memory and recent daily notes.
 func (ms *MemoryStore) GetMemoryContext() string {
-	longTerm := ms.ReadLongTerm()
-	recentNotes := ms.GetRecentDailyNotes(3)
+	// P1 体积瘦身：两段都按预算截断后再注入，避免单轮 system prompt 膨胀到 480K 字符。
+	// 长期记忆保留头部（最新条目在上面）；日记同样保留头部（今天在最前）。
+	longTerm := truncateKeepHead(ms.ReadLongTerm(), memoryLongTermBudgetBytes)
+	recentNotes := truncateKeepHead(ms.GetRecentDailyNotes(3), memoryDailyBudgetBytes)
 
 	if longTerm == "" && recentNotes == "" {
 		return ""

@@ -6,6 +6,8 @@
 package agent
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -310,8 +312,8 @@ func TestEnqueueDequeue(t *testing.T) {
 		t.Errorf("initial QueueDepth = %d, want 0", d)
 	}
 
-	orch.EnqueueMessage("hello")
-	orch.EnqueueMessage("world")
+	orch.EnqueueMessage("test", "test", "hello")
+	orch.EnqueueMessage("test", "test", "world")
 
 	if d := orch.QueueDepth(); d != 2 {
 		t.Errorf("QueueDepth after 2 enqueues = %d, want 2", d)
@@ -432,5 +434,129 @@ func TestPollQueueTick(t *testing.T) {
 	t1 := orch.findPlanTask("t1")
 	if t1.Status != NodeRunning {
 		t.Errorf("post-Poll task status = %v, want NodeRunning", t1.Status)
+	}
+}
+
+// TestProcessQueueRecordsHistory verifies that ProcessQueue records a
+// completed execution into the orchestrator history list.
+func TestProcessQueueRecordsHistory(t *testing.T) {
+	o := NewAutoLoopOrchestrator(DefaultLoopConfig())
+	o.ProcessFunc = func(ctx context.Context, instruction string) (string, error) {
+		return "ok:" + instruction, nil
+	}
+
+	o.EnqueueMessage("cli", "chat1", "hello")
+	if got := o.QueueDepth(); got != 1 {
+		t.Fatalf("QueueDepth = %d, want 1", got)
+	}
+
+	o.ProcessQueue()
+	if got := o.QueueDepth(); got != 0 {
+		t.Fatalf("QueueDepth after process = %d, want 0", got)
+	}
+
+	h := o.ListHistory()
+	if len(h) != 1 {
+		t.Fatalf("ListHistory len = %d, want 1 (entries: %+v)", len(h), h)
+	}
+	if h[0].Instruction != "hello" {
+		t.Errorf("history[0].Instruction = %q, want hello", h[0].Instruction)
+	}
+	if h[0].Status != "completed" {
+		t.Errorf("history[0].Status = %q, want completed", h[0].Status)
+	}
+	if h[0].ID == "" {
+		t.Error("history[0].ID is empty, want unique id")
+	}
+}
+
+// TestProcessQueueRecordsFailureHistory verifies failed executions are
+// recorded with status "failed" and the error message.
+func TestProcessQueueRecordsFailureHistory(t *testing.T) {
+	o := NewAutoLoopOrchestrator(DefaultLoopConfig())
+	sent := ""
+	o.OnResult = func(channel, chatID, result string) {
+		sent = result
+	}
+	o.ProcessFunc = func(ctx context.Context, instruction string) (string, error) {
+		return "", fmt.Errorf("boom")
+	}
+
+	o.EnqueueMessage("cli", "chat1", "task-fail")
+	o.ProcessQueue()
+
+	h := o.ListHistory()
+	if len(h) != 1 {
+		t.Fatalf("ListHistory len = %d, want 1", len(h))
+	}
+	if h[0].Status != "failed" {
+		t.Errorf("history[0].Status = %q, want failed", h[0].Status)
+	}
+	if h[0].ErrorMessage != "boom" {
+		t.Errorf("history[0].ErrorMessage = %q, want boom", h[0].ErrorMessage)
+	}
+	if sent == "" {
+		t.Error("OnResult was not called on failure")
+	}
+}
+
+// TestEnqueueMessageTriggersAutoProcess verifies that EnqueueMessage fires
+// an immediate poll pulse (Trigger), so /auto run does not require a manual
+// /auto step when the AgentLoop select loop is consuming the tick channel
+// (as it does in production).
+func TestEnqueueMessageTriggersAutoProcess(t *testing.T) {
+	o := NewAutoLoopOrchestrator(DefaultLoopConfig())
+	o.Start() // start the periodic ticker (pulses tickerCh)
+	defer o.Stop()
+
+	// Simulate the AgentLoop.Run() select loop that consumes Tick() and
+	// calls PollQueue — this is exactly what production wiring does.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-o.Tick():
+				o.PollQueue(ctx)
+			}
+		}
+	}()
+
+	processed := make(chan string, 1)
+	o.ProcessFunc = func(ctx context.Context, instruction string) (string, error) {
+		processed <- instruction
+		return "done:" + instruction, nil
+	}
+
+	o.EnqueueMessage("cli", "chat1", "auto-task")
+
+	select {
+	case instr := <-processed:
+		if instr != "auto-task" {
+			t.Errorf("processed = %q, want auto-task", instr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("EnqueueMessage did not auto-trigger processing within 3s")
+	}
+}
+
+// TestHistoryCap verifies history is capped at 100 entries.
+func TestHistoryCap(t *testing.T) {
+	o := NewAutoLoopOrchestrator(DefaultLoopConfig())
+	o.ProcessFunc = func(ctx context.Context, instruction string) (string, error) {
+		return "ok", nil
+	}
+	for i := 0; i < 150; i++ {
+		o.EnqueueMessage("cli", "chat1", fmt.Sprintf("task-%d", i))
+		o.ProcessQueue()
+	}
+	h := o.ListHistory()
+	if len(h) != 100 {
+		t.Fatalf("ListHistory len = %d, want capped at 100", len(h))
+	}
+	if h[0].Instruction != "task-50" {
+		t.Errorf("history[0].Instruction = %q, want task-50 (oldest retained)", h[0].Instruction)
 	}
 }

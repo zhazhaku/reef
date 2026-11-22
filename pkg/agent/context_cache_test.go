@@ -211,20 +211,28 @@ func TestMtimeAutoInvalidation(t *testing.T) {
 		contentV1  string
 		contentV2  string
 		checkField string // substring to verify in rebuilt prompt
+		// systemPromptCarries is false for sources that R2 no longer renders
+		// into the static system prefix (memory now travels as a trailing user
+		// message). Those sources must still trip the mtime invalidation
+		// machinery, but the rebuilt system prompt is expected to stay
+		// byte-identical — the change surfaces in the memory message instead.
+		systemPromptCarries bool
 	}{
 		{
-			name:       "bootstrap file change",
-			file:       "AGENT.md",
-			contentV1:  "# Original Agent",
-			contentV2:  "# Updated Agent",
-			checkField: "Updated Agent",
+			name:                "bootstrap file change",
+			file:                "AGENT.md",
+			contentV1:           "# Original Agent",
+			contentV2:           "# Updated Agent",
+			checkField:          "Updated Agent",
+			systemPromptCarries: true,
 		},
 		{
-			name:       "memory file change",
-			file:       "memory/MEMORY.md",
-			contentV1:  "# Memory\nUser likes Go.",
-			contentV2:  "# Memory\nUser likes Rust.",
-			checkField: "User likes Rust",
+			name:                "memory file change",
+			file:                "memory/MEMORY.md",
+			contentV1:           "# Memory\nUser likes Go.",
+			contentV2:           "# Memory\nUser likes Rust.",
+			checkField:          "User likes Rust",
+			systemPromptCarries: false,
 		},
 	}
 
@@ -255,12 +263,24 @@ func TestMtimeAutoInvalidation(t *testing.T) {
 
 			// Should auto-rebuild without explicit InvalidateCache()
 			sp2 := cb.BuildSystemPromptWithCache()
-			if sp1 == sp2 {
-				t.Errorf("cache not rebuilt after %s change", tt.file)
+			if tt.systemPromptCarries {
+				if sp1 == sp2 {
+					t.Errorf("cache not rebuilt after %s change", tt.file)
+				}
+				if !strings.Contains(sp2, tt.checkField) {
+					t.Errorf("rebuilt prompt missing expected content %q", tt.checkField)
+				}
+				return
 			}
-			if !strings.Contains(sp2, tt.checkField) {
-				t.Errorf("rebuilt prompt missing expected content %q", tt.checkField)
+
+			// R2: this source is no longer rendered into the static system
+			// prefix, so the rebuilt prompt must be byte-identical even though
+			// the source file changed. The change has to surface in the
+			// injected memory message instead.
+			if sp1 != sp2 {
+				t.Errorf("system prompt changed after %s change; this source must not be part of the static prefix", tt.file)
 			}
+			assertMemoryMessageContains(t, cb, tt.checkField)
 		})
 	}
 
@@ -352,18 +372,23 @@ func TestNewFileCreationInvalidatesCache(t *testing.T) {
 		file       string // relative path inside workspace
 		content    string
 		checkField string // substring to verify in rebuilt prompt
+		// See TestMtimeAutoInvalidation: false = source is no longer part of
+		// the static system prefix (R2 memory move).
+		systemPromptCarries bool
 	}{
 		{
-			name:       "new bootstrap file",
-			file:       "SOUL.md",
-			content:    "# Soul\nBe kind and helpful.",
-			checkField: "Be kind and helpful",
+			name:                "new bootstrap file",
+			file:                "SOUL.md",
+			content:             "# Soul\nBe kind and helpful.",
+			checkField:          "Be kind and helpful",
+			systemPromptCarries: true,
 		},
 		{
-			name:       "new memory file",
-			file:       "memory/MEMORY.md",
-			content:    "# Memory\nUser prefers dark mode.",
-			checkField: "User prefers dark mode",
+			name:                "new memory file",
+			file:                "memory/MEMORY.md",
+			content:             "# Memory\nUser prefers dark mode.",
+			checkField:          "User prefers dark mode",
+			systemPromptCarries: false,
 		},
 	}
 
@@ -393,9 +418,18 @@ func TestNewFileCreationInvalidatesCache(t *testing.T) {
 
 			// Cache should auto-invalidate because file went from absent -> present
 			sp2 := cb.BuildSystemPromptWithCache()
-			if !strings.Contains(sp2, tt.checkField) {
-				t.Errorf("cache not invalidated on new file creation: expected %q in prompt", tt.checkField)
+			if tt.systemPromptCarries {
+				if !strings.Contains(sp2, tt.checkField) {
+					t.Errorf("cache not invalidated on new file creation: expected %q in prompt", tt.checkField)
+				}
+				return
 			}
+			// R2: memory lives in a trailing user message, so the static prompt
+			// must stay identical while the memory message picks the new content up.
+			if sp1 != sp2 {
+				t.Errorf("system prompt changed on new %s; memory must not be part of the static prefix", tt.file)
+			}
+			assertMemoryMessageContains(t, cb, tt.checkField)
 		})
 	}
 }
@@ -772,4 +806,19 @@ func BenchmarkBuildMessagesWithCache(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = cb.BuildMessages(history, "summary", "new message", nil, "cli", "test", "", "")
 	}
+}
+
+// assertMemoryMessageContains verifies that the injected [MEMORY_CONTEXT]
+// message carries want. Used by the cache-invalidation tests whose source is no
+// longer part of the static system prefix after R2 moved memory out.
+func assertMemoryMessageContains(t *testing.T, cb *ContextBuilder, want string) {
+	t.Helper()
+	msgs := cb.BuildMessages(nil, "", "ping", nil, "", "", "", "")
+	for _, m := range msgs {
+		if strings.HasPrefix(strings.TrimSpace(m.Content), memoryMessageMarker) &&
+			strings.Contains(m.Content, want) {
+			return
+		}
+	}
+	t.Errorf("injected memory message missing expected content %q", want)
 }

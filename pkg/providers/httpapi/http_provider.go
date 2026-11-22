@@ -85,6 +85,17 @@ func (p *HTTPProvider) SupportsNativeSearch() bool {
 	return p.delegate.SupportsNativeSearch()
 }
 
+// SupportsThinking implements providers.ThinkingCapable by forwarding to the
+// underlying OpenAI-compatible provider. This makes thinking_level reach the
+// request body for DeepSeek hosts (deepseek.com), which support V4 thinking
+// mode via {"thinking": {"type": "enabled"}, "reasoning_effort": "high"|"max"}.
+func (p *HTTPProvider) SupportsThinking() bool {
+	if p == nil || p.delegate == nil {
+		return false
+	}
+	return p.delegate.SupportsThinking()
+}
+
 func (p *HTTPProvider) SetProviderName(providerName string) {
 	if p == nil || p.delegate == nil {
 		return

@@ -37,6 +37,10 @@ func (s *ModeStore) GetMode(ctx context.Context, convID string) (ConversationMod
 	switch modeStr {
 	case "hermes":
 		return ModeHermes, nil
+	case "auto":
+		return ModeAuto, nil
+	case "manual":
+		return ModeManual, nil
 	default:
 		return ModeChat, nil
 	}

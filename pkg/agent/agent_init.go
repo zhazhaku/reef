@@ -142,6 +142,12 @@ func NewAgentLoop(
 	// Register shared tools to all agents (now that al is created)
 	registerSharedTools(al, cfg, msgBus, registry, provider)
 
+	// Initialize AutoLoop Orchestrator for /auto CLI commands
+	al.orchestrator = NewAutoLoopOrchestrator(DefaultLoopConfig())
+	// Start the periodic ticker so auto mode drains the queue automatically
+	// without requiring a manual "/auto step". Safe no-op if already started.
+	al.orchestrator.Start()
+
 	return al
 }
 

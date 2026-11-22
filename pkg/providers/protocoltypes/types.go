@@ -26,14 +26,14 @@ type FunctionCall struct {
 }
 
 type LLMResponse struct {
-	Content                string            `json:"content"`
-	ReasoningContent       string            `json:"reasoning_content,omitempty"`
-	ReasoningContentPresent bool           `json:"reasoning_content_present,omitempty"` // True when the API returned reasoning_content field (even if empty). DeepSeek thinking mode requires this to be round-tripped.
-	ToolCalls              []ToolCall        `json:"tool_calls,omitempty"`
-	FinishReason           string            `json:"finish_reason"`
-	Usage                  *UsageInfo        `json:"usage,omitempty"`
-	Reasoning              string            `json:"reasoning"`
-	ReasoningDetails       []ReasoningDetail `json:"reasoning_details"`
+	Content                 string            `json:"content"`
+	ReasoningContent        string            `json:"reasoning_content,omitempty"`
+	ReasoningContentPresent bool              `json:"reasoning_content_present,omitempty"` // True when the API returned reasoning_content field (even if empty). DeepSeek thinking mode requires this to be round-tripped.
+	ToolCalls               []ToolCall        `json:"tool_calls,omitempty"`
+	FinishReason            string            `json:"finish_reason"`
+	Usage                   *UsageInfo        `json:"usage,omitempty"`
+	Reasoning               string            `json:"reasoning"`
+	ReasoningDetails        []ReasoningDetail `json:"reasoning_details"`
 }
 
 type ReasoningDetail struct {
@@ -47,6 +47,11 @@ type UsageInfo struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
+
+	// DeepSeek 自动前缀缓存实测值。非 DeepSeek 供应商可能不返回，此时保持 0。
+	// 注意：官方字段名就是 prompt_cache_hit_tokens / prompt_cache_miss_tokens。
+	PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheMissTokens int `json:"prompt_cache_miss_tokens,omitempty"`
 }
 
 // CacheControl marks a content block for LLM-side prefix caching.
@@ -80,11 +85,11 @@ type Attachment struct {
 }
 
 type Message struct {
-	Role             string         `json:"role"`
-	Content          string         `json:"content"`
-	Media            []string       `json:"media,omitempty"`
-	Attachments      []Attachment   `json:"attachments,omitempty"`
-	ReasoningContent string         `json:"reasoning_content,omitempty"`
+	Role             string       `json:"role"`
+	Content          string       `json:"content"`
+	Media            []string     `json:"media,omitempty"`
+	Attachments      []Attachment `json:"attachments,omitempty"`
+	ReasoningContent string       `json:"reasoning_content,omitempty"`
 	// ReasoningContentPresent is true when the model returned a reasoning_content
 	// field (even if empty). DeepSeek thinking mode requires this to be
 	// round-tripped — the field must exist in subsequent requests.

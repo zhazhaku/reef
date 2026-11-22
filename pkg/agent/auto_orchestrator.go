@@ -15,8 +15,45 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/zhazhaku/reef/pkg/logger"
 )
+
+// contextKey is a private type for context values carried from the task queue
+// into ProcessFunc, so the executor knows the ORIGINAL channel/chat of the user
+// who submitted the task. Without this, results cannot be delivered back.
+type contextKey int
+
+const (
+	ctxKeyChannel contextKey = iota
+	ctxKeyChatID
+)
+
+// WithTaskContext returns a new context carrying the queued task's source
+// channel and chat ID.
+func WithTaskContext(ctx context.Context, channel, chatID string) context.Context {
+	ctx = context.WithValue(ctx, ctxKeyChannel, channel)
+	ctx = context.WithValue(ctx, ctxKeyChatID, chatID)
+	return ctx
+}
+
+// ChannelFromContext returns the source channel carried in ctx (empty if none).
+func ChannelFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(ctxKeyChannel).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// ChatIDFromContext returns the source chat ID carried in ctx (empty if none).
+func ChatIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(ctxKeyChatID).(string); ok {
+		return v
+	}
+	return ""
+}
 
 // ============================================================================
 // State Definitions
@@ -224,6 +261,15 @@ type OrchestratorStatus struct {
 // AutoLoopOrchestrator — Core Engine
 // ============================================================================
 
+// QueuedTask represents a user message waiting to be processed
+// by the orchestrator. It carries the original message metadata
+// so the result can be sent back to the correct channel.
+type QueuedTask struct {
+	Channel string
+	ChatID  string
+	Content string
+}
+
 // AutoLoopOrchestrator is the central execution engine for Auto and
 // Manual modes. It coordinates task planning, client pool lifecycle,
 // dependency resolution, self-healing, and autoscaling.
@@ -244,13 +290,33 @@ type AutoLoopOrchestrator struct {
 	failedCount    int
 
 	// Task scheduling
-	taskQueue   []string                     // non-command message queue
+	taskQueue   []QueuedTask                 // queued user messages with metadata
 	activeTasks map[string]context.CancelFunc // running watchTask goroutines
+
+	// Ticker for periodic pulse (started via Start(), stopped via Stop())
+	ticker    *time.Ticker
+	started   bool
 	planLock    sync.Mutex                   // plan-dedicated lock (avoids mixing with mu)
+
+	// ProcessFunc is called to execute a single queued instruction.
+	// If nil, ProcessQueue drains silently (stub / Phase 3 behavior).
+	ProcessFunc func(ctx context.Context, instruction string) (string, error)
+
+	// OnResult is called after a queued task is successfully processed.
+	// It delivers the LLM result back to the user's original chat channel.
+	OnResult func(channel, chatID, result string)
 
 	// Wave 4A — Healer + AutoScaler
 	healer *Healer
 	scaler *AutoScaler
+
+	// Execution history — records every completed/failed ProcessQueue run.
+	// This is what /auto history reads from. Kept separate from the DAG plan
+	// so simple "/auto run" tasks (no plan) still show up in history.
+	history []HistoryEntry
+
+	// taskSeq generates unique history entry IDs.
+	taskSeq atomic.Int64
 
 	// Control channels
 	tickerCh chan time.Time
@@ -267,8 +333,13 @@ func NewAutoLoopOrchestrator(cfg LoopConfig) *AutoLoopOrchestrator {
 		mode:        ModeAuto, // default to auto mode
 		state:       StateIdle,
 		loopConfig:  cfg,
-		taskQueue:   make([]string, 0),
+		taskQueue:   make([]QueuedTask, 0),
 		activeTasks: make(map[string]context.CancelFunc),
+		history:     make([]HistoryEntry, 0),
+		ProcessFunc: func(ctx context.Context, instruction string) (string, error) {
+			// Default stub: silently drain. Override via ProcessFunc wiring.
+			return "", nil
+		},
 		healer:      NewHealer(DefaultRetryPolicy()),
 		scaler:      NewAutoScaler(1, 5, 5*time.Minute, 30*time.Second),
 		tickerCh:    make(chan time.Time, 10),
@@ -330,6 +401,35 @@ func (o *AutoLoopOrchestrator) Status() OrchestratorStatus {
 	return status
 }
 
+// Start begins the periodic ticker goroutine. It pulses tickerCh
+// every pollInterval (from loopConfig.PollEvery) so the AgentLoop
+// select block can trigger PollQueue cycles automatically.
+// Safe to call multiple times (no-op if already started).
+func (o *AutoLoopOrchestrator) Start() {
+	o.mu.Lock()
+	if o.started {
+		o.mu.Unlock()
+		return
+	}
+	o.started = true
+	interval := o.loopConfig.PollEvery
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	o.ticker = time.NewTicker(interval)
+	o.mu.Unlock()
+
+	go func() {
+		for t := range o.ticker.C {
+			select {
+			case o.tickerCh <- t:
+			default:
+				// Channel full; drop the pulse silently
+			}
+		}
+	}()
+}
+
 // Stop gracefully stops the orchestrator. It signals the main loop
 // to stop accepting new tasks, drains in-flight tasks, and cleans
 // up resources.
@@ -340,6 +440,12 @@ func (o *AutoLoopOrchestrator) Stop() {
 		return
 	}
 	o.state = StateIdle
+	
+	// Stop the periodic ticker if running
+	if o.ticker != nil {
+		o.ticker.Stop()
+	}
+	o.started = false
 	o.mu.Unlock()
 
 	// Signal the main loop to exit
@@ -401,6 +507,11 @@ func (o *AutoLoopOrchestrator) PollQueue(ctx context.Context) {
 	o.mu.Lock()
 	if o.plan == nil || o.plan.Status == PlanCompleted || o.plan.Status == PlanFailed || o.plan.Status == PlanCancelled {
 		o.mu.Unlock()
+		// No active plan — process queued messages directly (fallback path).
+		// This enables simple "/auto run" scenarios without a DAG plan.
+		for o.QueueDepth() > 0 {
+			o.ProcessQueue()
+		}
 		return
 	}
 	o.mu.Unlock()
@@ -447,10 +558,20 @@ func (o *AutoLoopOrchestrator) PollQueue(ctx context.Context) {
 
 // EnqueueMessage appends a non-command user message to the task queue.
 // The message will be processed in the next PollQueue cycle.
-func (o *AutoLoopOrchestrator) EnqueueMessage(content string) {
+// channel and chatID identify where to send the result.
+func (o *AutoLoopOrchestrator) EnqueueMessage(channel, chatID, content string) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.taskQueue = append(o.taskQueue, content)
+	o.taskQueue = append(o.taskQueue, QueuedTask{
+		Channel: channel,
+		ChatID:  chatID,
+		Content: content,
+	})
+	o.mu.Unlock()
+
+	// Fire an immediate poll pulse so the message is processed automatically.
+	// Without this, "/auto run" would sit in the queue until the next ticker
+	// pulse (or a manual "/auto step"). Non-blocking; drops if channel full.
+	o.Trigger()
 }
 
 // QueueDepth returns the number of pending messages in the task queue.
@@ -590,12 +711,14 @@ func (o *AutoLoopOrchestrator) PollScale(ctx context.Context) {
 	// TODO(Wave 4B): real clientPool.SpawnClient() / .KillClient()
 }
 
-// ListQueue returns a copy of the current message queue.
+// ListQueue returns a copy of the current message queue contents.
 func (o *AutoLoopOrchestrator) ListQueue() []string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	result := make([]string, len(o.taskQueue))
-	copy(result, o.taskQueue)
+	for i, t := range o.taskQueue {
+		result[i] = t.Content
+	}
 	return result
 }
 
@@ -605,7 +728,16 @@ func (o *AutoLoopOrchestrator) ListQueue() []string {
 func (o *AutoLoopOrchestrator) ListHistory() []HistoryEntry {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	// For now, derive history from the current plan if one exists
+
+	// Prefer the real execution history recorded by ProcessQueue.
+	// This covers simple "/auto run" tasks that have no DAG plan.
+	if len(o.history) > 0 {
+		result := make([]HistoryEntry, len(o.history))
+		copy(result, o.history)
+		return result
+	}
+
+	// Fallback: derive history from the current plan if one exists.
 	if o.plan == nil {
 		return nil
 	}
@@ -624,7 +756,7 @@ func (o *AutoLoopOrchestrator) ListHistory() []HistoryEntry {
 }
 
 // ProcessQueue processes one message from the queue in manual mode.
-// It dequeues the message and triggers a plan execution cycle.
+// It dequeues the message and calls ProcessFunc to execute it.
 func (o *AutoLoopOrchestrator) ProcessQueue() {
 	o.mu.Lock()
 	if len(o.taskQueue) == 0 {
@@ -632,13 +764,51 @@ func (o *AutoLoopOrchestrator) ProcessQueue() {
 		return
 	}
 	// Dequeue the first message
-	msg := o.taskQueue[0]
+	task := o.taskQueue[0]
 	o.taskQueue = o.taskQueue[1:]
 	o.mu.Unlock()
 
-	// For manual step, just log the processing
-	// Full implementation in Phase 4+ handles actual task dispatch
-	_ = msg
+	// Execute via ProcessFunc (wired by AgentLoop in production,
+	// or no-op stub in unit tests).
+	if o.ProcessFunc != nil {
+		// Carry the original user channel/chatID so the executor can deliver
+		// the result back to the right place (previously hardcoded "cli"/"auto"
+		// caused "channel cli not found" delivery failures).
+		ctx := WithTaskContext(context.Background(), task.Channel, task.ChatID)
+		result, err := o.ProcessFunc(ctx, task.Content)
+
+		entry := HistoryEntry{
+			ID:           nextTaskID(int(o.taskSeq.Add(1))),
+			Instruction:  task.Content,
+			Status:       "completed",
+			ErrorMessage: "",
+		}
+		if err != nil {
+			entry.Status = "failed"
+			entry.ErrorMessage = err.Error()
+			logger.WarnCF("auto_orchestrator", "ProcessQueue execution failed",
+				map[string]any{"error": err.Error()})
+			// Send error back to user if OnResult is wired
+			if o.OnResult != nil {
+				o.OnResult(task.Channel, task.ChatID, "任务执行失败："+err.Error())
+			}
+		} else {
+			logger.InfoCF("auto_orchestrator", "ProcessQueue execution succeeded",
+				map[string]any{"result_len": len(result)})
+			// Send result back to user if OnResult is wired
+			if o.OnResult != nil {
+				o.OnResult(task.Channel, task.ChatID, result)
+			}
+		}
+
+		// Record execution history (thread-safe append under lock).
+		o.mu.Lock()
+		o.history = append(o.history, entry)
+		if len(o.history) > 100 {
+			o.history = o.history[len(o.history)-100:]
+		}
+		o.mu.Unlock()
+	}
 }
 
 // HistoryEntry is a lightweight record of a completed/failed task.

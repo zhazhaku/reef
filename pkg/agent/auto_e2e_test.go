@@ -62,7 +62,7 @@ func newE2EOrchestrator(t *testing.T) (*AutoLoopOrchestrator, *commands.Runtime,
 			"clients_max":     s.ClientsMax,
 		}
 	}
-	rt.SetAutoMode = func(mode string) (string, error) {
+	rt.SetAutoMode = func(channel, chatID, mode string) (string, error) {
 		var targetMode ConversationMode
 		switch mode {
 		case "auto":
@@ -106,8 +106,8 @@ func newE2EOrchestrator(t *testing.T) (*AutoLoopOrchestrator, *commands.Runtime,
 			MaxClients:  5,
 		})
 	}
-	rt.EnqueueAutoMessage = func(instruction string) {
-		orch.EnqueueMessage(instruction)
+	rt.EnqueueAutoMessage = func(channel, chatID, instruction string) {
+		orch.EnqueueMessage(channel, chatID, instruction)
 	}
 	rt.RunAutoStep = func() {
 		orch.ProcessQueue()

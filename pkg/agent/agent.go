@@ -9,6 +9,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/zhazhaku/reef/pkg/media"
 	"github.com/zhazhaku/reef/pkg/providers"
 	"github.com/zhazhaku/reef/pkg/reef"
+	"github.com/zhazhaku/reef/pkg/reef/lht"
 	"github.com/zhazhaku/reef/pkg/routing"
 	"github.com/zhazhaku/reef/pkg/safety"
 	"github.com/zhazhaku/reef/pkg/session"
@@ -80,6 +82,9 @@ type AgentLoop struct {
 
 	// AutoLoop Orchestrator — controls auto/manual execution modes
 	orchestrator *AutoLoopOrchestrator
+
+	// lhtHandler — /lht command family handler (LHT Engine). Set by gateway.
+	lhtHandler *lht.LhtHandler
 }
 
 // processOptions configures how a message is processed
@@ -160,6 +165,13 @@ func (al *AgentLoop) Run(ctx context.Context) error {
 			if !al.running.Load() {
 				return nil
 			}
+		case <-al.orchestratorTickChan():
+			// AutoLoop orchestrator tick — poll the task queue.
+			// If orchestrator is nil, the channel returns nil (blocks forever),
+			// so this case is never selected.
+			if al.orchestrator != nil {
+				al.orchestrator.PollQueue(context.Background())
+			}
 		case msg, ok := <-al.bus.InboundChan():
 			if !ok {
 				return nil
@@ -200,6 +212,26 @@ func (al *AgentLoop) Run(ctx context.Context) error {
 						}
 						continue
 					}
+				}
+			}
+
+			// In Auto mode, messages go to the auto orchestrator queue
+			// instead of normal AgentLoop turn processing.
+			// IMPORTANT: CLI commands (/auto, /manual, etc.) must NOT be enqueued
+			// — they need to reach the command handler for processing.
+			if al.orchestrator != nil && al.modeStore != nil {
+				convID := msg.Channel + ":" + msg.ChatID
+				mode, _ := al.modeStore.GetMode(ctx, convID)
+				// 审查修正 (P0-1): 同时拦截 ModeAuto 和 ModeManual——
+				// 手动模式下非命令消息同样应入队为单次任务（spec S1/S10），
+				// 否则会走正常自由对话管线，与规格矛盾。
+				if (mode == ModeAuto || mode == ModeManual) && !commands.HasCommandPrefix(msg.Content) {
+					al.orchestrator.EnqueueMessage(msg.Channel, msg.ChatID, msg.Content)
+					al.orchestrator.Trigger()
+					qlen := al.orchestrator.QueueDepth()
+					al.sendModeSwitchReply(msg.Channel, msg.ChatID,
+						fmt.Sprintf("任务已加入队列（队列深度: %d）", qlen))
+					continue
 				}
 			}
 
@@ -351,7 +383,8 @@ func (al *AgentLoop) handleConversationModeSwitch(ctx context.Context, msg bus.I
 		}
 		// Clear Hermes guard so all tools are available in chat mode.
 		al.hermesGuard = nil
-		al.sendModeSwitchReply(msg.Channel, msg.ChatID, "已切换到聊天模式。所有工具可用，自由对话。")
+		reply, _ := HandleModeSwitch(cmd, currentMode)
+		al.sendModeSwitchReply(msg.Channel, msg.ChatID, reply)
 		return true
 
 	case ModeCmdSwitchToHermes:
@@ -364,11 +397,33 @@ func (al *AgentLoop) handleConversationModeSwitch(ctx context.Context, msg bus.I
 		if al.hermesGuard == nil {
 			al.hermesGuard = NewHermesGuard(al.hermesMode)
 		}
-		al.sendModeSwitchReply(msg.Channel, msg.ChatID, "已切换到 Hermes 模式。当前无进行中的工作流，请发送需求开始协作。")
+		reply, _ := HandleModeSwitch(cmd, currentMode)
+		al.sendModeSwitchReply(msg.Channel, msg.ChatID, reply)
+		return true
+
+	case ModeCmdSwitchToAuto:
+		if err := al.modeStore.SetMode(ctx, convID, ModeAuto); err != nil {
+			logger.WarnCF("agent", "Mode store set failed", map[string]any{"error": err.Error()})
+			al.sendModeSwitchReply(msg.Channel, msg.ChatID, "模式切换失败，请重试。")
+			return true
+		}
+		reply, _ := HandleModeSwitch(cmd, currentMode)
+		al.sendModeSwitchReply(msg.Channel, msg.ChatID, reply)
+		return true
+
+	case ModeCmdSwitchToManual:
+		if err := al.modeStore.SetMode(ctx, convID, ModeManual); err != nil {
+			logger.WarnCF("agent", "Mode store set failed", map[string]any{"error": err.Error()})
+			al.sendModeSwitchReply(msg.Channel, msg.ChatID, "模式切换失败，请重试。")
+			return true
+		}
+		reply, _ := HandleModeSwitch(cmd, currentMode)
+		al.sendModeSwitchReply(msg.Channel, msg.ChatID, reply)
 		return true
 
 	case ModeCmdShowMode:
-		al.sendModeSwitchReply(msg.Channel, msg.ChatID, "当前模式: "+currentMode.String())
+		reply, _ := HandleModeSwitch(cmd, currentMode)
+		al.sendModeSwitchReply(msg.Channel, msg.ChatID, reply)
 		return true
 
 	default:
@@ -426,13 +481,34 @@ func (al *AgentLoop) RegisterReefTools(bridge reef.ReefBridge) {
 		agent.Tools.Register(tools.NewReefSubmitTaskTool(bridge))
 		agent.Tools.Register(tools.NewReefQueryTaskTool(bridge))
 		agent.Tools.Register(tools.NewReefStatusTool(bridge))
+		// reef_agents 查询白板注册表（别的 server 的地址/能力/在线状态/在跑任务）。
+		// 只在配置了 REEF_BOARD_URL 时注册：没有白板地址时这个工具每次调用都会
+		// 返回 "REEF_BOARD_URL is not set"，属于给模型看的噪音，不如不给。
+		if boardURL := strings.TrimSpace(os.Getenv("REEF_BOARD_URL")); boardURL != "" {
+			agent.Tools.Register(tools.NewReefAgentsToolWithURL(boardURL))
+		}
 		logger.InfoCF("agent", "Registered Reef coordination tools",
 			map[string]any{"agent_id": agentID})
 	}
 }
 
+// SetLhtHandler installs the LHT /lht command handler (wired by the gateway).
+func (al *AgentLoop) SetLhtHandler(h *lht.LhtHandler) {
+	al.lhtHandler = h
+}
+
 func (al *AgentLoop) Stop() {
 	al.running.Store(false)
+}
+
+// orchestratorTickChan returns a nil-safe ticker channel for the AutoLoop orchestrator.
+// When the orchestrator is nil (not wired), it returns nil — which blocks forever in a
+// select and is never selected. When wired, it returns the orchestrator's Tick channel.
+func (al *AgentLoop) orchestratorTickChan() <-chan time.Time {
+	if al.orchestrator == nil {
+		return nil
+	}
+	return al.orchestrator.Tick()
 }
 
 // Close releases resources held by agent session stores. Call after Stop.
@@ -687,6 +763,20 @@ func (al *AgentLoop) runAgentLoop(
 	if opts.SendResponse && result.finalContent != "" {
 		// Security: scan and redact PII from output before delivery
 		content := result.finalContent
+		// Internal-context leakage guard: strip reply-wrapper / tool-call
+		// echoes from degenerate LLM completions so raw tags never reach the
+		// user channel (see outbound_sanitize.go).
+		if cleaned := sanitizeOutboundContent(content); cleaned != "" {
+			content = cleaned
+		} else {
+			logger.WarnCF("agent", "Suppressed degenerate final content (internal wrapper echo)",
+				map[string]any{
+					"agent_id":     agent.ID,
+					"session_key":  opts.Dispatch.SessionKey,
+					"final_length": len(result.finalContent),
+				})
+			return "", "", nil
+		}
 		if piiCategory := safety.ScanOutput(content); piiCategory != "" {
 			logger.WarnCF("agent", "PII detected in agent output, redacting",
 				map[string]any{
