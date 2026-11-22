@@ -30,15 +30,15 @@ type evolutionRecorder interface {
 
 // TaskRunner manages the execution lifecycle of tasks on a Client node.
 type TaskRunner struct {
-	connector   *Connector
-	exec        ExecFunc
-	mu          sync.Mutex
-	tasks       map[string]*RunningTask
-	maxRetries  int
-	retryDelay  time.Duration
-	logger      *slog.Logger
-	observer    evolutionObserver // optional — set via SetEvolutionObserver
-	recorder    evolutionRecorder // optional — set via SetEvolutionRecorder
+	connector  *Connector
+	exec       ExecFunc
+	mu         sync.Mutex
+	tasks      map[string]*RunningTask
+	maxRetries int
+	retryDelay time.Duration
+	logger     *slog.Logger
+	observer   evolutionObserver // optional — set via SetEvolutionObserver
+	recorder   evolutionRecorder // optional — set via SetEvolutionRecorder
 }
 
 // RunningTask represents an in-flight task on the Client.
@@ -53,16 +53,20 @@ type RunningTask struct {
 	Error       error
 	Attempts    []reef.AttemptRecord
 	ToolCalls   []evolution.ToolCallRecord // tool calls recorded during execution
-	mu          sync.Mutex
+	// Budget 是本次执行的 token 预算（nil = 不限额）。它同时是：
+	//   - 硬闸的电源（ctx 里挂同一个指针，CallLLM 靠它拒绝/扣费）
+	//   - 软闸的数据源（reportProgress 把 Used() 当累计值上报白板）
+	Budget *reef.Budget
+	mu     sync.Mutex
 }
 
 // TaskRunnerOptions configures the runner.
 type TaskRunnerOptions struct {
-	Connector   *Connector
-	Exec        ExecFunc
-	MaxRetries  int
-	RetryDelay  time.Duration // base delay for retries (default 1s)
-	Logger      *slog.Logger
+	Connector  *Connector
+	Exec       ExecFunc
+	MaxRetries int
+	RetryDelay time.Duration // base delay for retries (default 1s)
+	Logger     *slog.Logger
 }
 
 // NewTaskRunner creates a new task runner.
@@ -112,13 +116,31 @@ func (r *TaskRunner) RecordToolCall(taskID string, tc evolution.ToolCallRecord) 
 	rt.mu.Unlock()
 }
 
-// StartTask begins execution of a new task.
+// StartTask begins execution of a new task（不限额，保持旧签名兼容）。
+//
+// 需要预算的调用方走 StartTaskBudget —— 这是硬闸唯一的通电入口。
 func (r *TaskRunner) StartTask(taskID, instruction string, maxRetries int) {
+	r.StartTaskBudget(taskID, instruction, maxRetries, 0)
+}
+
+// StartTaskBudget begins execution with a token budget.
+//
+// budgetTokens <= 0 表示不限额：此时 Budget 保持 nil，WithBudget 原样返回
+// ctx，CallLLM 的入口闸/扣费都走「不限额」分支（不做任何比较）。
+func (r *TaskRunner) StartTaskBudget(taskID, instruction string, maxRetries int, budgetTokens int64) {
 	if maxRetries <= 0 {
 		maxRetries = r.maxRetries
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	// 预算先建、再挂 ctx：agent 主循环与所有 sub-turn 共用同一个指针，
+	// atomic 计数因此是全局唯一的（多 goroutine 也不会各记各的）。
+	var budget *reef.Budget
+	if budgetTokens > 0 {
+		budget = &reef.Budget{Limit: budgetTokens}
+	}
+	ctx = reef.WithBudget(ctx, budget)
+
 	tc := reef.NewTaskContext(taskID, cancel)
 	rt := &RunningTask{
 		TaskID:      taskID,
@@ -127,6 +149,7 @@ func (r *TaskRunner) StartTask(taskID, instruction string, maxRetries int) {
 		CancelFunc:  cancel,
 		TaskCtx:     tc,
 		Status:      "running",
+		Budget:      budget,
 	}
 
 	r.mu.Lock()
@@ -285,11 +308,18 @@ func (r *TaskRunner) GetTask(taskID string) *RunningTask {
 // ---------------------------------------------------------------------------
 
 func (r *TaskRunner) reportProgress(taskID, status string, percent int, message string) {
+	// 累计 token 消耗：只在有限额时填（不限额任务填 0，白板侧
+	// `TokensUsed > 0` 的判据就不会误触软闸）。
+	var used int64
+	if rt := r.GetTask(taskID); rt != nil && rt.Budget != nil {
+		used = rt.Budget.Used()
+	}
 	msg, _ := reef.NewMessage(reef.MsgTaskProgress, taskID, reef.TaskProgressPayload{
 		TaskID:          taskID,
 		Status:          status,
 		ProgressPercent: percent,
 		Message:         message,
+		TokensUsed:      used,
 	})
 	_ = r.connector.Send(msg)
 }
@@ -393,4 +423,27 @@ func (r *TaskRunner) buildTaskFromRunning(rt *RunningTask) *reef.Task {
 		AssignedClient: "", // filled by caller if needed
 		AttemptHistory: rt.Attempts,
 	}
+}
+
+// ActiveTaskIDs returns the IDs of tasks this client is currently executing.
+//
+// The connector reports these on every heartbeat so the server can renew their
+// leases. Filtering on Status matters: the tasks map retains finished entries
+// (for query_task), but a finished task must not keep a lease alive.
+func (r *TaskRunner) ActiveTaskIDs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.tasks))
+	for id, rt := range r.tasks {
+		if rt == nil {
+			continue
+		}
+		rt.mu.Lock()
+		st := rt.Status
+		rt.mu.Unlock()
+		if st == "running" || st == "paused" {
+			out = append(out, id)
+		}
+	}
+	return out
 }

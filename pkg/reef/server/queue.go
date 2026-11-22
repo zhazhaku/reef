@@ -97,3 +97,20 @@ func (q *TaskQueue) Expire(now time.Time) []*reef.Task {
 	q.tasks = kept
 	return expired
 }
+
+// Remove deletes a task by ID and reports whether it was present.
+//
+// This completes the Queue interface for the legacy slice-backed queue.
+// (The production queue is PriorityQueue; this type is kept for tests and for
+// callers that want strict FIFO ordering.)
+func (q *TaskQueue) Remove(taskID string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, t := range q.tasks {
+		if t.ID == taskID {
+			q.tasks = append(q.tasks[:i], q.tasks[i+1:]...)
+			return true
+		}
+	}
+	return false
+}

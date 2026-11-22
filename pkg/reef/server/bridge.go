@@ -9,6 +9,7 @@ package server
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/zhazhaku/reef/pkg/reef"
@@ -54,6 +55,24 @@ func (b *ServerBridge) SubmitTask(instruction string, requiredRole string, requi
 	}
 	if opts.ReplyTo != nil && !opts.ReplyTo.IsZero() {
 		task.ReplyTo = opts.ReplyTo
+	}
+	// 门控声明必须在 Submit 前落到 task 上：scheduler.Submit 会把 task_created
+	// 写进账本，而 GateAdmitted 正是从那条事件里读「这个任务声没声明门控」。
+	// 晚一步赋值就会变成「任务声明了门控但账本里没有」，两边判断不一致。
+	if opts.GateRequired {
+		task.GateRequired = true
+		task.GateScript = opts.GateScript
+	}
+	// 依赖同理，且同样必须在 Submit 之前赋值：
+	// scheduler.Submit 会把 task_created 写进账本，
+	// GateAdmitted 从那条事件读 dependencies。
+	if len(opts.Dependencies) > 0 {
+		task.Dependencies = make([]string, 0, len(opts.Dependencies))
+		for _, d := range opts.Dependencies {
+			if d = strings.TrimSpace(d); d != "" {
+				task.Dependencies = append(task.Dependencies, d)
+			}
+		}
 	}
 
 	if err := b.scheduler.Submit(task); err != nil {

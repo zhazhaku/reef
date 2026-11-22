@@ -30,15 +30,15 @@ const (
 	MsgControlAck    MessageType = "control_ack"
 
 	// Phase 6: Evolution Engine messages
-	MsgGeneSubmit          MessageType = "gene_submit"
-	MsgGeneApproved        MessageType = "gene_approved"
-	MsgGeneRejected        MessageType = "gene_rejected"
-	MsgGeneBroadcast       MessageType = "gene_broadcast"
-	MsgSkillDraftProposed  MessageType = "skill_draft_proposed"
-	MsgTaskClaim           MessageType = "task_claim"
-	MsgTaskAvailable       MessageType = "task_available"
-	MsgTaskClaimed         MessageType = "task_claimed"
-	MsgTaskBlock           MessageType = "task_block"
+	MsgGeneSubmit         MessageType = "gene_submit"
+	MsgGeneApproved       MessageType = "gene_approved"
+	MsgGeneRejected       MessageType = "gene_rejected"
+	MsgGeneBroadcast      MessageType = "gene_broadcast"
+	MsgSkillDraftProposed MessageType = "skill_draft_proposed"
+	MsgTaskClaim          MessageType = "task_claim"
+	MsgTaskAvailable      MessageType = "task_available"
+	MsgTaskClaimed        MessageType = "task_claimed"
+	MsgTaskBlock          MessageType = "task_block"
 
 	// Phase 7: Raft messages
 	MsgRaftLeaderChange MessageType = "raft_leader_change"
@@ -69,8 +69,8 @@ func (mt MessageType) IsValid() bool {
 type Message struct {
 	MsgType   MessageType     `json:"msg_type"`
 	TaskID    string          `json:"task_id,omitempty"`
-	Timestamp int64           `json:"timestamp"`        // Unix milliseconds
-	Payload   json.RawMessage `json:"payload"`          // concrete type depends on MsgType
+	Timestamp int64           `json:"timestamp"` // Unix milliseconds
+	Payload   json.RawMessage `json:"payload"`   // concrete type depends on MsgType
 }
 
 // NewMessage creates a Message envelope with the current timestamp.
@@ -117,8 +117,8 @@ type RegisterPayload struct {
 
 // RegisterAckPayload is sent by Server to confirm successful registration.
 type RegisterAckPayload struct {
-	ClientID  string `json:"client_id"`
-	ServerTime int64 `json:"server_time"`
+	ClientID   string `json:"client_id"`
+	ServerTime int64  `json:"server_time"`
 }
 
 // RegisterNackPayload is sent by Server to reject registration.
@@ -129,47 +129,67 @@ type RegisterNackPayload struct {
 // HeartbeatPayload is sent periodically by Client.
 type HeartbeatPayload struct {
 	Timestamp int64 `json:"timestamp"`
+	// ActiveTasks lists the task IDs this client is currently executing.
+	// The server renews their leases on each heartbeat, so a long-running task
+	// (30+ minutes) is not mistaken for a dead worker just because it has not
+	// emitted a progress event.
+	ActiveTasks []string `json:"active_tasks,omitempty"`
 }
 
 // TaskDispatchPayload is sent by Server to assign a task to a Client.
 type TaskDispatchPayload struct {
-	TaskID         string            `json:"task_id"`
-	Instruction    string            `json:"instruction"`
-	Context        map[string]any    `json:"context,omitempty"`
-	RequiredRole   string            `json:"required_role"`
-	RequiredSkills []string          `json:"required_skills,omitempty"`
-	MaxRetries     int               `json:"max_retries"`
-	TimeoutMs      int64             `json:"timeout_ms"`
-	ModelHint      string            `json:"model_hint,omitempty"`
-	CreatedAt      int64             `json:"created_at"`
-	ReplyTo        *ReplyToContext   `json:"reply_to,omitempty"`
+	TaskID         string          `json:"task_id"`
+	Instruction    string          `json:"instruction"`
+	Context        map[string]any  `json:"context,omitempty"`
+	RequiredRole   string          `json:"required_role"`
+	RequiredSkills []string        `json:"required_skills,omitempty"`
+	MaxRetries     int             `json:"max_retries"`
+	TimeoutMs      int64           `json:"timeout_ms"`
+	ModelHint      string          `json:"model_hint,omitempty"`
+	CreatedAt      int64           `json:"created_at"`
+	ReplyTo        *ReplyToContext `json:"reply_to,omitempty"`
+
+	// BudgetTokens 是任务的 token 硬上限（0 = 不限额）。client 收到后据此
+	// 构造 reef.Budget 挂进执行 ctx —— 这是硬闸唯一的通电方式。
+	BudgetTokens int64 `json:"budget_tokens,omitempty"`
+	// MaxRounds 是同一任务的重试轮次上限（0 = 不限）。server 侧的轮次闸
+	// 用它，client 收到只是留痕（便于日志对账）。
+	MaxRounds int `json:"max_rounds,omitempty"`
 }
 
 // TaskProgressPayload is sent by Client to report task execution progress.
 type TaskProgressPayload struct {
 	TaskID          string `json:"task_id"`
-	Status          string `json:"status"`           // "started", "running", "paused"
+	Status          string `json:"status"` // "started", "running", "paused"
 	ProgressPercent int    `json:"progress_percent,omitempty"`
 	Message         string `json:"message,omitempty"`
 	Timestamp       int64  `json:"timestamp"`
+	// TokensUsed 是本任务到此刻为止的【累计】token 消耗，不是增量。
+	// 用累计值：增量丢一条就永久错，累计值丢一条下次自动纠正。
+	TokensUsed int64 `json:"tokens_used,omitempty"`
 }
 
 // TaskCompletedPayload is sent by Client when a task finishes successfully.
 type TaskCompletedPayload struct {
-	TaskID           string         `json:"task_id"`
-	Result           map[string]any `json:"result"`
-	ExecutionTimeMs  int64          `json:"execution_time_ms"`
-	Timestamp        int64          `json:"timestamp"`
+	TaskID          string         `json:"task_id"`
+	Result          map[string]any `json:"result"`
+	ExecutionTimeMs int64          `json:"execution_time_ms"`
+	Timestamp       int64          `json:"timestamp"`
+
+	// GateOK 是 client 执行 gate 脚本的结果。仅在任务 GateRequired=true 时有意义。
+	GateOK bool `json:"gate_ok,omitempty"`
+	// GateFailed 是 gate 输出里的 failed_ids（如 "J1,J5"）。
+	GateFailed string `json:"gate_failed,omitempty"`
 }
 
 // TaskFailedPayload is sent by Client when a task fails permanently.
 type TaskFailedPayload struct {
-	TaskID          string          `json:"task_id"`
-	ErrorType       string          `json:"error_type"`       // "execution_error", "timeout", "cancelled", "escalated"
-	ErrorMessage    string          `json:"error_message"`
-	ErrorDetail     string          `json:"error_detail,omitempty"`
-	AttemptHistory  []AttemptRecord `json:"attempt_history"`
-	Timestamp       int64           `json:"timestamp"`
+	TaskID         string          `json:"task_id"`
+	ErrorType      string          `json:"error_type"` // "execution_error", "timeout", "cancelled", "escalated"
+	ErrorMessage   string          `json:"error_message"`
+	ErrorDetail    string          `json:"error_detail,omitempty"`
+	AttemptHistory []AttemptRecord `json:"attempt_history"`
+	Timestamp      int64           `json:"timestamp"`
 }
 
 // ControlPayload is used for cancel/pause/resume control messages.
@@ -257,6 +277,14 @@ type TaskClaimedPayload struct {
 	TaskID    string `json:"task_id"`
 	ClaimedBy string `json:"claimed_by"`
 	ClaimedAt int64  `json:"claimed_at"`
+	// OK reports whether the claim succeeded. False means another client holds
+	// a live lease; the client must not start work on this task.
+	// Omitted by older servers, so clients must treat an absent value as true
+	// for backward compatibility.
+	OK     *bool  `json:"ok,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	// LeaseUntil is the unix-millisecond deadline for this claim.
+	LeaseUntil int64 `json:"lease_until,omitempty"`
 }
 
 // TaskBlockPayload is sent by Client to report a blocking condition.

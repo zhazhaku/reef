@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -22,6 +23,14 @@ type AdminServer struct {
 	logger       *slog.Logger
 	evolutionHub *evolutionsrv.EvolutionHub
 	skillMerger  *evolutionsrv.SkillMergerImpl
+	// board is the task whiteboard (append-only ledger + lease table).
+	// nil disables the /api/v2/board/* routes entirely.
+	board *Board
+	// boardProxy is set instead of board when the server is configured to use a
+	// remote whiteboard service (Config.BoardURL). In that mode the admin's
+	// /api/v2/board/* routes forward to the whiteboard service so the UI keeps
+	// working against a single source of truth.
+	boardProxy *RemoteBoard
 }
 
 // NewAdminServer creates an admin HTTP handler.
@@ -39,12 +48,16 @@ func NewAdminServer(registry *Registry, scheduler *Scheduler, token string, logg
 func (a *AdminServer) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/status", a.authMiddleware(a.handleStatus))
 	mux.HandleFunc("/admin/tasks", a.authMiddleware(a.handleTasks))
+	// 改任务预算：改内存（下次派发生效）+ 调白板留痕（失败只 warn）。
+	mux.HandleFunc("/admin/tasks/budget", a.authMiddleware(a.handleTaskBudget))
 	mux.HandleFunc("/admin/evolution/status", a.authMiddleware(a.handleEvolutionStatus))
 	mux.HandleFunc("/admin/skills/approve", a.authMiddleware(a.handleSkillApprove))
 	mux.HandleFunc("/admin/skills/reject", a.authMiddleware(a.handleSkillReject))
 	mux.HandleFunc("/admin/clients/shutdown", a.authMiddleware(a.handleClientShutdown))
 	mux.HandleFunc("/admin/tasks/cancel", a.authMiddleware(a.handleTaskCancel))
 	mux.HandleFunc("/tasks", a.authMiddleware(a.handleSubmitTask))
+	// Task whiteboard: append-only ledger + lease/claim state.
+	a.boardRoutes(mux)
 }
 
 // SetEvolutionHub sets the evolution hub for the admin server.
@@ -58,6 +71,18 @@ func (a *AdminServer) SetSkillMerger(merger *evolutionsrv.SkillMergerImpl) {
 }
 
 // SetWebSocketServer sets the WebSocket server for sending control messages.
+// SetBoard injects the task whiteboard. Must be called before RegisterRoutes
+// for the /api/v2/board/* endpoints to be available.
+func (a *AdminServer) SetBoard(b *Board) {
+	a.board = b
+}
+
+// SetBoardProxy makes the admin board routes forward to a remote whiteboard.
+// Used when this server does not own the ledger (multi-server deployment).
+func (a *AdminServer) SetBoardProxy(rb *RemoteBoard) {
+	a.boardProxy = rb
+}
+
 func (a *AdminServer) SetWebSocketServer(ws *WebSocketServer) {
 	a.wsServer = ws
 }
@@ -81,12 +106,12 @@ func (a *AdminServer) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 
 // StatusResponse is the JSON shape for /admin/status.
 type StatusResponse struct {
-	ServerVersion     string                `json:"server_version"`
-	StartTime         int64                 `json:"start_time"`
-	UptimeMs          int64                 `json:"uptime_ms"`
-	ConnectedClients  []*reef.ClientInfo    `json:"connected_clients"`
-	DisconnectedCount int                   `json:"disconnected_count"`
-	StaleCount        int                   `json:"stale_count"`
+	ServerVersion     string             `json:"server_version"`
+	StartTime         int64              `json:"start_time"`
+	UptimeMs          int64              `json:"uptime_ms"`
+	ConnectedClients  []*reef.ClientInfo `json:"connected_clients"`
+	DisconnectedCount int                `json:"disconnected_count"`
+	StaleCount        int                `json:"stale_count"`
 }
 
 func (a *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -130,15 +155,15 @@ type TasksResponse struct {
 
 // TaskSummary is a lightweight representation of a task for the API.
 type TaskSummary struct {
-	TaskID         string           `json:"task_id"`
-	Status         reef.TaskStatus  `json:"status"`
-	RequiredRole   string           `json:"required_role"`
-	RequiredSkills []string         `json:"required_skills"`
-	Priority       int              `json:"priority"`
-	AssignedClient string           `json:"assigned_client_id,omitempty"`
-	CreatedAt      int64            `json:"created_at"`
-	StartedAt      *int64           `json:"started_at,omitempty"`
-	CompletedAt    *int64           `json:"completed_at,omitempty"`
+	TaskID         string          `json:"task_id"`
+	Status         reef.TaskStatus `json:"status"`
+	RequiredRole   string          `json:"required_role"`
+	RequiredSkills []string        `json:"required_skills"`
+	Priority       int             `json:"priority"`
+	AssignedClient string          `json:"assigned_client_id,omitempty"`
+	CreatedAt      int64           `json:"created_at"`
+	StartedAt      *int64          `json:"started_at,omitempty"`
+	CompletedAt    *int64          `json:"completed_at,omitempty"`
 }
 
 // TaskStats holds aggregate statistics.
@@ -301,8 +326,8 @@ func (a *AdminServer) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 
 // EvolutionStatusResponse is the JSON shape for /admin/evolution/status.
 type EvolutionStatusResponse struct {
-	Enabled bool             `json:"enabled"`
-	Stats   *EvolutionStats  `json:"stats,omitempty"`
+	Enabled bool            `json:"enabled"`
+	Stats   *EvolutionStats `json:"stats,omitempty"`
 }
 
 // EvolutionStats holds evolution engine statistics.
@@ -368,6 +393,17 @@ func generateTaskID() string {
 	defer taskIDMu.Unlock()
 	taskIDCounter++
 	return "task-" + strconv.Itoa(taskIDCounter) + "-" + strconv.FormatInt(time.Now().UnixMilli(), 36)
+}
+
+// decodeJSON decodes a JSON request body with a size cap.
+func decodeJSON(r *http.Request, v any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -563,10 +599,10 @@ func (a *AdminServer) handleClientShutdown(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":   "shutdown_broadcast",
-		"sent":     shutdownAll,
-		"failed":   failed,
-		"reason":   req.Reason,
+		"status": "shutdown_broadcast",
+		"sent":   shutdownAll,
+		"failed": failed,
+		"reason": req.Reason,
 	})
 }
 
@@ -606,5 +642,54 @@ func (a *AdminServer) handleTaskCancel(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":  "cancelled",
 		"task_id": req.TaskID,
+	})
+}
+
+// POST /admin/tasks/budget
+// req:  {"task_id":"...","budget_tokens":200000,"by":"human"}
+// resp: {"ok":true,"task_id":"...","budget_tokens":200000}
+//
+// 两件事分开做：改内存是让「下次派发/后续判断」用新值；写账本是留痕。
+// 留痕失败只 warn —— 否则白板一抖，改预算这个动作就失败了。
+func (a *AdminServer) handleTaskBudget(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		TaskID       string `json:"task_id"`
+		BudgetTokens int64  `json:"budget_tokens"`
+		By           string `json:"by"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if req.TaskID == "" {
+		writeJSON(w, map[string]any{"ok": false, "error": "task_id is required"})
+		return
+	}
+	if req.BudgetTokens < 0 {
+		writeJSON(w, map[string]any{"ok": false, "error": "budget_tokens must be >= 0"})
+		return
+	}
+	if req.By == "" {
+		req.By = "human"
+	}
+
+	t := a.scheduler.GetTask(req.TaskID)
+	if t == nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "task not found: " + req.TaskID})
+		return
+	}
+	t.BudgetTokens = req.BudgetTokens
+
+	if err := a.recordBudgetAny(req.TaskID, req.BudgetTokens, req.By); err != nil {
+		a.logger.Warn("admin: record budget update failed",
+			slog.String("task_id", req.TaskID),
+			slog.String("error", err.Error()))
+	}
+	writeJSON(w, map[string]any{
+		"ok": true, "task_id": req.TaskID, "budget_tokens": req.BudgetTokens,
 	})
 }

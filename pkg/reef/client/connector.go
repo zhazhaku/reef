@@ -46,6 +46,11 @@ type Connector struct {
 	// onGeneBroadcast is called when a gene_broadcast message is received
 	// from the server. The callback receives the parsed payload.
 	onGeneBroadcast func(reef.GeneBroadcastPayload)
+
+	// activeTasksFn reports the task IDs currently executing. It is invoked on
+	// every heartbeat so the server can renew those leases. nil = no tasks.
+	activeTasksFn func() []string
+	atMu          sync.RWMutex
 }
 
 // ConnectorOptions configures a new Connector.
@@ -137,6 +142,12 @@ func (c *Connector) ClientID() string { return c.clientID }
 
 // Role returns the configured role.
 func (c *Connector) Role() string { return c.role }
+
+// Skills returns the skills this client advertised at registration.
+func (c *Connector) Skills() []string { return c.skills }
+
+// Capacity returns how many tasks this client is willing to run concurrently.
+func (c *Connector) Capacity() int { return c.capacity }
 
 // ServerURL returns the configured server URL.
 func (c *Connector) ServerURL() string { return c.serverURL }
@@ -418,12 +429,26 @@ func (c *Connector) heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			msg, _ := reef.NewMessage(reef.MsgHeartbeat, "", reef.HeartbeatPayload{
-				Timestamp: time.Now().UnixMilli(),
-			})
+			c.atMu.RLock()
+			fn := c.activeTasksFn
+			c.atMu.RUnlock()
+			hb := reef.HeartbeatPayload{Timestamp: time.Now().UnixMilli()}
+			if fn != nil {
+				hb.ActiveTasks = fn()
+			}
+			msg, _ := reef.NewMessage(reef.MsgHeartbeat, "", hb)
 			_ = c.Send(msg)
 		}
 	}
+}
+
+// SetActiveTasksFunc registers a callback that reports the task IDs this
+// client is currently executing. The server renews their leases on heartbeat.
+// Pass nil to stop reporting.
+func (c *Connector) SetActiveTasksFunc(fn func() []string) {
+	c.atMu.Lock()
+	c.activeTasksFn = fn
+	c.atMu.Unlock()
 }
 
 func (c *Connector) reconnectLoop(ctx context.Context) {

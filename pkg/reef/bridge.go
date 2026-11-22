@@ -31,20 +31,35 @@ type TaskOptions struct {
 	ModelHint  string
 	Context    map[string]any
 	ReplyTo    *ReplyToContext
+
+	// GateRequired 声明该任务完成前必须过外部验收脚本。
+	// 为 true 时，派发前要求账本里存在人类审批事件（task_gate_approval），
+	// 否则任务会停在队列里等审批 —— 这是「没人批就不派发」的执行点。
+	GateRequired bool
+	// GateScript 是判据脚本路径（绝对路径，或相对 agent workspace）。
+	GateScript string
+
+	// Dependencies 声明该任务的前置任务 ID。
+	//
+	// 这是依赖门的「声明端」：GateAdmitted 从账本 task_created 事件的
+	// dependencies 字段读前置，而那条事件正是 Submit 时写的。
+	// 不在这里带上，任务进账本时就是无依赖的 ——
+	// 判定端再严密也没有东西可判。
+	Dependencies []string
 }
 
 // TaskSnapshot is a point-in-time view of a task's state.
 type TaskSnapshot struct {
-	TaskID          string         `json:"task_id"`
-	Status          string         `json:"status"`
-	Instruction     string         `json:"instruction"`
-	AssignedClient  string         `json:"assigned_client,omitempty"`
-	Result          *TaskResult    `json:"result,omitempty"`
-	Error           *TaskError     `json:"error,omitempty"`
+	TaskID          string          `json:"task_id"`
+	Status          string          `json:"status"`
+	Instruction     string          `json:"instruction"`
+	AssignedClient  string          `json:"assigned_client,omitempty"`
+	Result          *TaskResult     `json:"result,omitempty"`
+	Error           *TaskError      `json:"error,omitempty"`
 	AttemptHistory  []AttemptRecord `json:"attempt_history,omitempty"`
-	EscalationCount int            `json:"escalation_count"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
+	EscalationCount int             `json:"escalation_count"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
 }
 
 // SystemStatus represents the overall Reef system status.

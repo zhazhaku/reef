@@ -129,18 +129,40 @@ type AttemptRecord struct {
 
 // Task is the domain object representing a unit of work in Reef.
 type Task struct {
-	ID              string
-	Status          TaskStatus
-	Instruction     string
-	RequiredRole    string
-	RequiredSkills  []string
-	MaxRetries      int
-	TimeoutMs       int64
-	ModelHint       string   // optional: preferred model for execution
-	Priority        int      // 1-10, higher = more urgent, default 5
-	ParentTaskID    string   // ID of parent task (empty if root)
-	SubTaskIDs      []string // IDs of child sub-tasks
-	Dependencies    []string // IDs of tasks this task depends on
+	ID             string
+	Status         TaskStatus
+	Instruction    string
+	RequiredRole   string
+	RequiredSkills []string
+	MaxRetries     int
+	TimeoutMs      int64
+	ModelHint      string   // optional: preferred model for execution
+	Priority       int      // 1-10, higher = more urgent, default 5
+	ParentTaskID   string   // ID of parent task (empty if root)
+	SubTaskIDs     []string // IDs of child sub-tasks
+	Dependencies   []string // IDs of tasks this task depends on
+
+	// GateRequired 表示该任务完成前必须过外部验收脚本。
+	// true 时派发前要求账本里存在 task_gate_approval 事件（人类审批），
+	// 否则不派发。false 时不拦截，但会记一条 task_no_gate 留痕。
+	GateRequired bool `json:"gate_required,omitempty"`
+	// GateScript 是判据脚本路径（绝对路径或相对 workspace）。
+	// 仅在 GateRequired=true 时有意义。
+	GateScript string `json:"gate_script,omitempty"`
+
+	// BudgetTokens 是任务的 token 硬上限。0 = 不限额（探索期）。
+	// 超过即熔断：agent 侧 CallLLM 返回 ErrBudgetExceeded，
+	// 白板侧写 task_budget_exceeded 并置 budget_hold（等人类裁决）。
+	// 注意：这里只记 token，不记金额 —— 金额是显示层派生（token × 单价），
+	// 存进任务里会和 token 打架（改汇率就要改历史记录）。
+	BudgetTokens int64 `json:"budget_tokens,omitempty"`
+	// MaxRounds 是同一任务的重试轮次上限。0 = 不限。
+	// 计数点 = 该任务被 claim 的次数（Board.attempts 高水位表），
+	// 与 maxGateInjections（管"门拦了几次"）不是一回事。
+	MaxRounds int `json:"max_rounds,omitempty"`
+	// BudgetBy 记录谁设的预算（人 / agent id），仅审计用。
+	BudgetBy string `json:"budget_by,omitempty"`
+
 	ReplyTo         *ReplyToContext // routing info for result delivery
 	AssignedClient  string
 	Result          *TaskResult

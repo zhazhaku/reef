@@ -16,21 +16,21 @@ import (
 )
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin:     func(r *http.Request) bool { return true },
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
 }
 
 // Conn represents a single WebSocket connection to a Client.
 type Conn struct {
-	id       string
-	ws       *websocket.Conn
-	sendCh   chan reef.Message
-	registry *Registry
+	id        string
+	ws        *websocket.Conn
+	sendCh    chan reef.Message
+	registry  *Registry
 	scheduler *Scheduler
-	token    string
-	mu       sync.Mutex
-	closed   bool
+	token     string
+	mu        sync.Mutex
+	closed    bool
 }
 
 // WebSocketServer accepts and manages Client connections.
@@ -40,6 +40,9 @@ type WebSocketServer struct {
 	token     string
 	conns     sync.Map // map[string]*Conn
 	logger    *slog.Logger
+	// board is the task whiteboard. nil disables event recording (the server
+	// then behaves exactly as before this feature existed).
+	board BoardClient
 
 	pendingMu       sync.Mutex
 	pendingControls map[string][]reef.Message // buffered control messages for disconnected clients
@@ -278,6 +281,98 @@ func (s *WebSocketServer) handleMessage(c *Conn, msg reef.Message) {
 		var payload reef.HeartbeatPayload
 		_ = msg.DecodePayload(&payload)
 		c.registry.UpdateHeartbeat(c.id)
+		// Board: renew the leases of every task this client reports as active.
+		// This is what lets a long silent task (one big LLM call, a 30-minute
+		// render) keep its lease without fabricating progress events.
+		if s.board != nil && len(payload.ActiveTasks) > 0 {
+			for _, taskID := range payload.ActiveTasks {
+				if _, err := s.board.Renew(taskID, c.id); err != nil {
+					s.logger.Debug("board: renew on heartbeat failed",
+						slog.String("task_id", taskID),
+						slog.String("client_id", c.id),
+						slog.String("error", err.Error()))
+				}
+			}
+		}
+
+	case reef.MsgTaskClaim:
+		// Pull-model claim: a client that saw task_available asks for the task.
+		// Claim is atomic, so N simultaneous claimants produce exactly one
+		// winner and the losers get ok=false rather than a silent double-run.
+		var payload reef.TaskClaimPayload
+		if err := msg.DecodePayload(&payload); err != nil {
+			s.logger.Warn("decode task_claim payload failed",
+				slog.String("client_id", c.id),
+				slog.String("error", err.Error()))
+			break
+		}
+		taskID := payload.TaskID
+		if taskID == "" {
+			taskID = msg.TaskID
+		}
+		ok := false
+		var holder string
+		var leaseUntil int64
+
+		// Prefer seizing a still-queued task: the pull path. This dispatches
+		// immediately, so the client gets a normal task_dispatch right after
+		// and needs no separate execution path.
+		if s.scheduler != nil {
+			claimed, h, err := s.scheduler.ClaimAndDispatch(taskID, c.id)
+			switch {
+			case err != nil:
+				// Not queued (already running, or unknown). Fall through to the
+				// board check so the client still learns who holds it.
+				s.logger.Debug("scheduler claim skipped",
+					slog.String("task_id", taskID),
+					slog.String("client_id", c.id),
+					slog.String("reason", err.Error()))
+			case claimed:
+				ok = true
+			default:
+				holder = h
+			}
+		}
+
+		// Board bookkeeping: claim the lease (also covers tasks that are not in
+		// the scheduler queue, e.g. ones created straight through the board API).
+		if !ok && s.board != nil && holder == "" {
+			var err error
+			ok, holder, err = s.board.Claim(taskID, c.id, 0)
+			if err != nil {
+				s.logger.Warn("board: claim failed",
+					slog.String("task_id", taskID),
+					slog.String("client_id", c.id),
+					slog.String("error", err.Error()))
+				ok = false
+			}
+		}
+		if ok && s.board != nil {
+			if claim, found := s.board.ClaimOf(taskID); found {
+				leaseUntil = claim.LeaseUntil
+			}
+		}
+		// Acknowledge either way: rejection is a normal outcome that the client
+		// must be able to see, otherwise it would start work on a task it does
+		// not own.
+		okCopy := ok
+		ack := reef.TaskClaimedPayload{
+			TaskID:     taskID,
+			ClaimedBy:  c.id,
+			ClaimedAt:  time.Now().UnixMilli(),
+			OK:         &okCopy,
+			LeaseUntil: leaseUntil,
+		}
+		if !ok && holder != "" {
+			ack.Reason = "already claimed by " + holder
+		}
+		if m, err := reef.NewMessage(reef.MsgTaskClaimed, taskID, ack); err == nil {
+			if err := s.SendMessage(c.id, m); err != nil {
+				s.logger.Debug("send task_claimed failed",
+					slog.String("client_id", c.id),
+					slog.String("error", err.Error()))
+			}
+		}
 
 	case reef.MsgTaskProgress:
 		var payload reef.TaskProgressPayload
@@ -292,6 +387,21 @@ func (s *WebSocketServer) handleMessage(c *Conn, msg reef.Message) {
 				_ = task.Transition(reef.TaskPaused)
 			}
 		}
+		// Board: progress doubles as the lease renewal signal, so a working
+		// client never needs a separate heartbeat. Persisted events are
+		// throttled inside Board.Progress.
+		if s.board != nil && payload.TaskID != "" {
+			extra := map[string]any{"status": payload.Status}
+			if payload.ProgressPercent > 0 {
+				extra["progress_percent"] = payload.ProgressPercent
+			}
+			// 预算软闸的输入：客户端上报的【累计】token 消耗。
+			// 累计值丢一条下次自动纠正；增量丢一条就永久错。
+			if payload.TokensUsed > 0 {
+				extra["tokens_used"] = payload.TokensUsed
+			}
+			s.board.Progress(payload.TaskID, c.id, payload.Message, extra)
+		}
 
 	case reef.MsgTaskCompleted:
 		var payload reef.TaskCompletedPayload
@@ -300,6 +410,13 @@ func (s *WebSocketServer) handleMessage(c *Conn, msg reef.Message) {
 				slog.String("client_id", c.id),
 				slog.String("task_id", msg.TaskID),
 				slog.String("error", err.Error()))
+			break
+		}
+
+		// 任务级 gate：声明了 gate_required 的任务，只有 gate 过（或未声明门控）
+		// 才算完成。没过门 → 重新入队；连续同样失败 → 已升级人工，停住。
+		// 其余任务走下面的原路径，行为与改动前完全一致。
+		if gated, done := s.applyTaskGate(msg.TaskID, c.id, payload); gated && !done {
 			break
 		}
 		result := &reef.TaskResult{Metadata: payload.Result}
@@ -312,6 +429,17 @@ func (s *WebSocketServer) handleMessage(c *Conn, msg reef.Message) {
 				slog.String("client_id", c.id),
 				slog.String("task_id", msg.TaskID),
 				slog.String("error", err.Error()))
+		}
+		if s.board != nil {
+			detail := map[string]any{
+				"execution_time_ms": payload.ExecutionTimeMs,
+				"result_len":        len(result.Text),
+			}
+			if err := s.board.Finish(msg.TaskID, c.id, true, detail); err != nil {
+				s.logger.Warn("board: finish(completed) failed",
+					slog.String("task_id", msg.TaskID),
+					slog.String("error", err.Error()))
+			}
 		}
 
 	case reef.MsgTaskFailed:
@@ -333,6 +461,17 @@ func (s *WebSocketServer) handleMessage(c *Conn, msg reef.Message) {
 				slog.String("client_id", c.id),
 				slog.String("task_id", msg.TaskID),
 				slog.String("error", err.Error()))
+		}
+		if s.board != nil {
+			detail := map[string]any{
+				"error_type":    payload.ErrorType,
+				"error_message": truncateForLedger(payload.ErrorMessage, 500),
+			}
+			if err := s.board.Finish(msg.TaskID, c.id, false, detail); err != nil {
+				s.logger.Warn("board: finish(failed) failed",
+					slog.String("task_id", msg.TaskID),
+					slog.String("error", err.Error()))
+			}
 		}
 
 	case reef.MsgControlAck:
@@ -385,6 +524,10 @@ func (s *WebSocketServer) SendMessage(clientID string, msg reef.Message) error {
 		return fmt.Errorf("client %s send buffer full", clientID)
 	}
 }
+
+// SetBoard injects the task whiteboard. When unset, all board bookkeeping is
+// skipped and behaviour is identical to a server built without the board.
+func (s *WebSocketServer) SetBoard(b BoardClient) { s.board = b }
 
 func isControlMessage(mt reef.MessageType) bool {
 	switch mt {
@@ -448,4 +591,91 @@ func (s *WebSocketServer) SetEvolutionHub(hub *evolutionsrv.EvolutionHub) {
 // GetEvolutionHub returns the current evolution hub, or nil if not set.
 func (s *WebSocketServer) GetEvolutionHub() *evolutionsrv.EvolutionHub {
 	return s.evolutionHub
+}
+
+// BroadcastTaskAvailable announces a queued task to every connected client.
+//
+// Clients filter by role/skills/capacity themselves, so the server does not
+// duplicate matchClient's logic here. The announcement is advisory: a client
+// that ignores it loses nothing, because TryDispatch still runs the push path.
+func (s *WebSocketServer) BroadcastTaskAvailable(task *reef.Task) {
+	if task == nil {
+		return
+	}
+	summary := task.Instruction
+	if len(summary) > 200 {
+		summary = truncateForLedger(summary, 200)
+	}
+	payload := reef.TaskAvailablePayload{
+		TaskID:         task.ID,
+		RequiredRole:   task.RequiredRole,
+		RequiredSkills: task.RequiredSkills,
+		Priority:       task.Priority,
+		Instruction:    summary,
+		ExpiresAt:      time.Now().Add(2 * time.Minute).UnixMilli(),
+	}
+	msg, err := reef.NewMessage(reef.MsgTaskAvailable, task.ID, payload)
+	if err != nil {
+		s.logger.Debug("build task_available failed", slog.String("error", err.Error()))
+		return
+	}
+	s.Broadcast(msg)
+	s.logger.Debug("announced task_available",
+		slog.String("task_id", task.ID),
+		slog.String("required_role", task.RequiredRole))
+}
+
+// applyTaskGate 处理「任务声明了门控」的完成上报。
+//
+// 返回 (gated, done)：
+//   - gated=false          → 不是门控任务，调用方走原有完成路径
+//   - gated=true,  done=true  → 门过了，调用方继续走完成路径
+//   - gated=true,  done=false → 门没过，调用方必须 break（已重新入队或已升级人工）
+func (s *WebSocketServer) applyTaskGate(taskID, clientID string, payload reef.TaskCompletedPayload) (bool, bool) {
+	task := s.scheduler.GetTask(taskID)
+	if task == nil || !task.GateRequired {
+		return false, false
+	}
+	// 只有本地白板能派生 streak / 写裁决事件；远端白板模式下宁可放行也不卡任务，
+	// 但要留一条 warn，免得「门没生效」被静默吞掉。
+	lb, ok := s.board.(*Board)
+	if !ok {
+		s.logger.Warn("task gate skipped: local board unavailable",
+			slog.String("task_id", taskID),
+			slog.String("client_id", clientID))
+		return false, false
+	}
+
+	requeue, streak, err := lb.GateResult(taskID, clientID, payload.GateOK, payload.GateFailed, "")
+	if err != nil {
+		s.logger.Warn("board: gate_result failed",
+			slog.String("task_id", taskID),
+			slog.String("error", err.Error()))
+	}
+	if payload.GateOK {
+		s.logger.Info("task gate passed",
+			slog.String("task_id", taskID),
+			slog.String("client_id", clientID))
+		return true, true
+	}
+	if requeue && streak < gateStreakEscalateAt {
+		if err := s.scheduler.RequeueExpired(taskID, clientID); err != nil {
+			s.logger.Warn("scheduler: requeue after gate failure failed",
+				slog.String("task_id", taskID),
+				slog.String("error", err.Error()))
+		}
+		// 账本侧也要放掉租约：否则 claim 表里仍占着这个任务，
+		// 下一次 Claim/派发会被 "already held" 挡住。
+		_ = lb.Release(taskID, clientID, "gate_failed")
+		s.logger.Info("task gate failed, requeued",
+			slog.String("task_id", taskID),
+			slog.Int("streak", streak),
+			slog.String("failed_ids", payload.GateFailed))
+		return true, false
+	}
+	s.logger.Warn("task gate escalated to human (streak limit)",
+		slog.String("task_id", taskID),
+		slog.Int("streak", streak),
+		slog.String("failed_ids", payload.GateFailed))
+	return true, false
 }
