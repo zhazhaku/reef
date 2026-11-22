@@ -302,33 +302,33 @@ type ToolFeedbackConfig struct {
 }
 
 type AgentDefaults struct {
-	Workspace                 string             `json:"workspace"                        env:"REEF_AGENTS_DEFAULTS_WORKSPACE"`
-	RestrictToWorkspace       bool               `json:"restrict_to_workspace"            env:"REEF_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE"`
-	AllowReadOutsideWorkspace bool               `json:"allow_read_outside_workspace"     env:"REEF_AGENTS_DEFAULTS_ALLOW_READ_OUTSIDE_WORKSPACE"`
-	Provider                  string             `json:"provider"                         env:"REEF_AGENTS_DEFAULTS_PROVIDER"`
-	ModelName                 string             `json:"model_name"                       env:"REEF_AGENTS_DEFAULTS_MODEL_NAME"`
-	ModelFallbacks            []string           `json:"model_fallbacks,omitempty"`
-	ImageModel                string             `json:"image_model,omitempty"            env:"REEF_AGENTS_DEFAULTS_IMAGE_MODEL"`
-	ImageModelFallbacks       []string           `json:"image_model_fallbacks,omitempty"`
-	MaxTokens                 int                `json:"max_tokens"                       env:"REEF_AGENTS_DEFAULTS_MAX_TOKENS"`
-	LLMRetryMaxAttempts            int `json:"llm_retry_max_attempts,omitempty"            env:"REEF_AGENTS_DEFAULTS_LLM_RETRY_MAX_ATTEMPTS"`
-	LLMRetryBaseDelaySeconds       int `json:"llm_retry_base_delay_seconds,omitempty"     env:"REEF_AGENTS_DEFAULTS_LLM_RETRY_BASE_DELAY_SECONDS"`
-	ScheduledRetryIntervalMinutes  int `json:"scheduled_retry_interval_minutes,omitempty" env:"REEF_AGENTS_DEFAULTS_SCHEDULED_RETRY_INTERVAL_MINUTES"`
-	ContextWindow             int                `json:"context_window,omitempty"         env:"REEF_AGENTS_DEFAULTS_CONTEXT_WINDOW"`
-	Temperature               *float64           `json:"temperature,omitempty"            env:"REEF_AGENTS_DEFAULTS_TEMPERATURE"`
-	MaxToolIterations         int                `json:"max_tool_iterations"              env:"REEF_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS"`
-	TurnTimeoutMinutes        int                `json:"turn_timeout_minutes,omitempty"   env:"REEF_AGENTS_DEFAULTS_TURN_TIMEOUT_MINUTES"`
-	SummarizeMessageThreshold int                `json:"summarize_message_threshold"      env:"REEF_AGENTS_DEFAULTS_SUMMARIZE_MESSAGE_THRESHOLD"`
-	SummarizeTokenPercent     int                `json:"summarize_token_percent"          env:"REEF_AGENTS_DEFAULTS_SUMMARIZE_TOKEN_PERCENT"`
-	MaxMediaSize              int                `json:"max_media_size,omitempty"         env:"REEF_AGENTS_DEFAULTS_MAX_MEDIA_SIZE"`
-	Routing                   *RoutingConfig     `json:"routing,omitempty"`
-	SteeringMode              string             `json:"steering_mode,omitempty"          env:"REEF_AGENTS_DEFAULTS_STEERING_MODE"`      // "one-at-a-time" (default) or "all"
-	MaxParallelTurns          int                `json:"max_parallel_turns,omitempty"     env:"REEF_AGENTS_DEFAULTS_MAX_PARALLEL_TURNS"` // Max concurrent turns (0 or 1 = sequential)
-	SubTurn                   SubTurnConfig      `json:"subturn"                                                                                      envPrefix:"REEF_AGENTS_DEFAULTS_SUBTURN_"`
-	ToolFeedback              ToolFeedbackConfig `json:"tool_feedback,omitempty"`
-	SplitOnMarker             bool               `json:"split_on_marker"                  env:"REEF_AGENTS_DEFAULTS_SPLIT_ON_MARKER"` // split messages on <|[SPLIT]|> marker
-	ContextManager            string             `json:"context_manager,omitempty"        env:"REEF_AGENTS_DEFAULTS_CONTEXT_MANAGER"`
-	ContextManagerConfig      json.RawMessage    `json:"context_manager_config,omitempty" env:"REEF_AGENTS_DEFAULTS_CONTEXT_MANAGER_CONFIG"`
+	Workspace                     string             `json:"workspace"                        env:"REEF_AGENTS_DEFAULTS_WORKSPACE"`
+	RestrictToWorkspace           bool               `json:"restrict_to_workspace"            env:"REEF_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE"`
+	AllowReadOutsideWorkspace     bool               `json:"allow_read_outside_workspace"     env:"REEF_AGENTS_DEFAULTS_ALLOW_READ_OUTSIDE_WORKSPACE"`
+	Provider                      string             `json:"provider"                         env:"REEF_AGENTS_DEFAULTS_PROVIDER"`
+	ModelName                     string             `json:"model_name"                       env:"REEF_AGENTS_DEFAULTS_MODEL_NAME"`
+	ModelFallbacks                []string           `json:"model_fallbacks,omitempty"`
+	ImageModel                    string             `json:"image_model,omitempty"            env:"REEF_AGENTS_DEFAULTS_IMAGE_MODEL"`
+	ImageModelFallbacks           []string           `json:"image_model_fallbacks,omitempty"`
+	MaxTokens                     int                `json:"max_tokens"                       env:"REEF_AGENTS_DEFAULTS_MAX_TOKENS"`
+	LLMRetryMaxAttempts           int                `json:"llm_retry_max_attempts,omitempty"            env:"REEF_AGENTS_DEFAULTS_LLM_RETRY_MAX_ATTEMPTS"`
+	LLMRetryBaseDelaySeconds      int                `json:"llm_retry_base_delay_seconds,omitempty"     env:"REEF_AGENTS_DEFAULTS_LLM_RETRY_BASE_DELAY_SECONDS"`
+	ScheduledRetryIntervalMinutes int                `json:"scheduled_retry_interval_minutes,omitempty" env:"REEF_AGENTS_DEFAULTS_SCHEDULED_RETRY_INTERVAL_MINUTES"`
+	ContextWindow                 int                `json:"context_window,omitempty"         env:"REEF_AGENTS_DEFAULTS_CONTEXT_WINDOW"`
+	Temperature                   *float64           `json:"temperature,omitempty"            env:"REEF_AGENTS_DEFAULTS_TEMPERATURE"`
+	MaxToolIterations             int                `json:"max_tool_iterations"              env:"REEF_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS"`
+	TurnTimeoutMinutes            int                `json:"turn_timeout_minutes,omitempty"   env:"REEF_AGENTS_DEFAULTS_TURN_TIMEOUT_MINUTES"`
+	SummarizeMessageThreshold     int                `json:"summarize_message_threshold"      env:"REEF_AGENTS_DEFAULTS_SUMMARIZE_MESSAGE_THRESHOLD"`
+	SummarizeTokenPercent         int                `json:"summarize_token_percent"          env:"REEF_AGENTS_DEFAULTS_SUMMARIZE_TOKEN_PERCENT"`
+	MaxMediaSize                  int                `json:"max_media_size,omitempty"         env:"REEF_AGENTS_DEFAULTS_MAX_MEDIA_SIZE"`
+	Routing                       *RoutingConfig     `json:"routing,omitempty"`
+	SteeringMode                  string             `json:"steering_mode,omitempty"          env:"REEF_AGENTS_DEFAULTS_STEERING_MODE"`      // "one-at-a-time" (default) or "all"
+	MaxParallelTurns              int                `json:"max_parallel_turns,omitempty"     env:"REEF_AGENTS_DEFAULTS_MAX_PARALLEL_TURNS"` // Max concurrent turns (0 or 1 = sequential)
+	SubTurn                       SubTurnConfig      `json:"subturn"                                                                                      envPrefix:"REEF_AGENTS_DEFAULTS_SUBTURN_"`
+	ToolFeedback                  ToolFeedbackConfig `json:"tool_feedback,omitempty"`
+	SplitOnMarker                 bool               `json:"split_on_marker"                  env:"REEF_AGENTS_DEFAULTS_SPLIT_ON_MARKER"` // split messages on <|[SPLIT]|> marker
+	ContextManager                string             `json:"context_manager,omitempty"        env:"REEF_AGENTS_DEFAULTS_CONTEXT_MANAGER"`
+	ContextManagerConfig          json.RawMessage    `json:"context_manager_config,omitempty" env:"REEF_AGENTS_DEFAULTS_CONTEXT_MANAGER_CONFIG"`
 }
 
 const DefaultMaxMediaSize = 20 * 1024 * 1024 // 20 MB
@@ -422,6 +422,16 @@ type FeishuSettings struct {
 	VerificationToken   SecureString        `json:"verification_token,omitzero" yaml:"verification_token,omitempty" env:"REEF_CHANNELS_FEISHU_VERIFICATION_TOKEN"`
 	RandomReactionEmoji FlexibleStringSlice `json:"random_reaction_emoji"       yaml:"-"                            env:"REEF_CHANNELS_FEISHU_RANDOM_REACTION_EMOJI"`
 	IsLark              bool                `json:"is_lark"                     yaml:"-"                            env:"REEF_CHANNELS_FEISHU_IS_LARK"`
+	// DeepThinkingCard enables the native collapsible-panel deep thinking card
+	// (progressive reasoning accumulates in an expandable panel; the final
+	// answer and a collapsible reasoning summary are merged into one card).
+	// Default false: behaviour is identical to the legacy thinking card path.
+	DeepThinkingCard bool `json:"deep_thinking_card,omitempty" yaml:"-" env:"REEF_CHANNELS_FEISHU_DEEP_THINKING_CARD"`
+	// MergeToolSteps merges tool-feedback steps into the deep thinking card
+	// (each step shows the tool name and status). Only effective when
+	// DeepThinkingCard is enabled. Default false: tool feedback uses the
+	// legacy independent animation messages.
+	MergeToolSteps bool `json:"merge_tool_steps,omitempty" yaml:"-" env:"REEF_CHANNELS_FEISHU_MERGE_TOOL_STEPS"`
 }
 
 type DiscordSettings struct {
@@ -606,13 +616,13 @@ type ModelConfig struct {
 	Workspace   string `json:"workspace,omitempty"`    // Workspace path for CLI-based providers
 
 	// Optional optimizations
-	RPM            int               `json:"rpm,omitempty"`              // Requests per minute limit
-	MaxTokensField string            `json:"max_tokens_field,omitempty"` // Field name for max tokens (e.g., "max_completion_tokens")
-	RequestTimeout int               `json:"request_timeout,omitempty"`
-	StreamIdleTimeout int            `json:"stream_idle_timeout,omitempty"` // Seconds; max idle gap between stream chunks (0 = use default 180s)
-	ThinkingLevel  string            `json:"thinking_level,omitempty"` // Extended thinking: off|low|medium|high|xhigh|adaptive
-	ExtraBody      map[string]any    `json:"extra_body,omitempty"`     // Additional fields to inject into request body
-	CustomHeaders  map[string]string `json:"custom_headers,omitempty"` // Additional headers to inject into every HTTP request
+	RPM               int               `json:"rpm,omitempty"`              // Requests per minute limit
+	MaxTokensField    string            `json:"max_tokens_field,omitempty"` // Field name for max tokens (e.g., "max_completion_tokens")
+	RequestTimeout    int               `json:"request_timeout,omitempty"`
+	StreamIdleTimeout int               `json:"stream_idle_timeout,omitempty"` // Seconds; max idle gap between stream chunks (0 = use default 180s)
+	ThinkingLevel     string            `json:"thinking_level,omitempty"`      // Extended thinking: off|low|medium|high|xhigh|adaptive
+	ExtraBody         map[string]any    `json:"extra_body,omitempty"`          // Additional fields to inject into request body
+	CustomHeaders     map[string]string `json:"custom_headers,omitempty"`      // Additional headers to inject into every HTTP request
 
 	APIKeys SecureStrings `json:"api_keys,omitzero" yaml:"api_keys,omitempty"` // API authentication keys (multiple keys for failover)
 

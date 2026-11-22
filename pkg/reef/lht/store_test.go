@@ -137,7 +137,7 @@ func TestSaveLoadGoal(t *testing.T) {
 	goal := &Goal{
 		GoalID:      "g-001",
 		Description: "Build a CLI tool",
-		State:       StateGrounding,
+		State:       StatePlanning,
 		CreatedAt:   time.Now().UTC().Truncate(time.Second),
 		UpdatedAt:   time.Now().UTC().Truncate(time.Second),
 	}
@@ -190,8 +190,8 @@ func TestSaveLoadPlan(t *testing.T) {
 		GoalID:      "g-001",
 		PlanVersion: "20260803-a1b2c3",
 		Tasks: []TaskNode{
-			{TaskID: "t1", Description: "Setup project", State: StateGrounding},
-			{TaskID: "t2", Description: "Implement core", State: StateGrounding, Dependencies: []string{"t1"}},
+			{TaskID: "t1", Description: "Setup project", State: StatePlanning},
+			{TaskID: "t2", Description: "Implement core", State: StatePlanning, Dependencies: []string{"t1"}},
 		},
 		Capabilities: []string{"go", "docker"},
 	}
@@ -599,7 +599,7 @@ func TestLoadTask_PlanVersionEmpty(t *testing.T) {
 		t.Fatalf("EnsureTaskDirs: %v", err)
 	}
 
-	stateGoal := &Goal{GoalID: goalID, State: StateGrounding, PlanVersion: ""}
+	stateGoal := &Goal{GoalID: goalID, State: StatePlanning, PlanVersion: ""}
 	if err := s.SaveState(goalID, stateGoal); err != nil {
 		t.Fatalf("SaveState: %v", err)
 	}
@@ -618,7 +618,7 @@ func TestLoadTask_PlanVersionEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadTask should succeed with empty PlanVersion: %v", err)
 	}
-	if g.State != StateGrounding {
+	if g.State != StatePlanning {
 		t.Errorf("state: %q", g.State)
 	}
 	_ = p

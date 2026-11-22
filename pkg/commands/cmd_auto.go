@@ -112,7 +112,7 @@ func handleAutoMode(_ context.Context, req Request, rt *Runtime) error {
 		return req.Reply("Switching mode is not available (SetAutoMode not wired).")
 	}
 
-	old, err := rt.SetAutoMode(newMode)
+	old, err := rt.SetAutoMode(req.Channel, req.ChatID, newMode)
 	if err != nil {
 		return req.Reply(fmt.Sprintf("Failed to switch mode: %s", err.Error()))
 	}
@@ -138,7 +138,7 @@ func handleAutoRun(_ context.Context, req Request, rt *Runtime) error {
 		return req.Reply("EnqueueAutoMessage not wired.")
 	}
 
-	rt.EnqueueAutoMessage(text)
+	rt.EnqueueAutoMessage(req.Channel, req.ChatID, text)
 	return req.Reply(fmt.Sprintf("Task queued: %s", truncateForDisplay(text, 60)))
 }
 
@@ -170,7 +170,7 @@ func handleAutoLoop(_ context.Context, req Request, rt *Runtime) error {
 		if rt.SetAutoMode == nil {
 			return req.Reply("SetAutoMode not wired.")
 		}
-		rt.SetAutoMode("auto")
+		rt.SetAutoMode(req.Channel, req.ChatID, "auto")
 		if rt.SetAutoLoopCount != nil {
 			rt.SetAutoLoopCount(0) // 0 = infinite
 		}
@@ -183,7 +183,7 @@ func handleAutoLoop(_ context.Context, req Request, rt *Runtime) error {
 	}
 
 	if rt.SetAutoMode != nil {
-		rt.SetAutoMode("auto")
+		rt.SetAutoMode(req.Channel, req.ChatID, "auto")
 	}
 	if rt.SetAutoLoopCount != nil {
 		rt.SetAutoLoopCount(count)

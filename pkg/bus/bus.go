@@ -43,6 +43,14 @@ type MessageBus struct {
 	audioChunks   chan AudioChunk
 	voiceControls chan VoiceControl
 
+	// outboundTap is an optional mirror consumer for outbound messages. The
+	// outbound channel is single-consumer (the channel Manager's dispatcher);
+	// this tap lets extra observers (e.g. the UI bridge) see the stream without
+	// stealing messages from it. Best-effort mirroring: messages are dropped
+	// when the tap buffer is full or no tap is registered.
+	outboundTapMu sync.RWMutex
+	outboundTap   chan OutboundMessage
+
 	closeOnce      sync.Once
 	done           chan struct{}
 	closed         atomic.Bool
@@ -106,11 +114,45 @@ func (mb *MessageBus) PublishOutbound(ctx context.Context, msg OutboundMessage) 
 	if msg.Context.isZero() {
 		return ErrMissingOutboundContext
 	}
-	return publish(ctx, mb, mb.outbound, msg)
+	if err := publish(ctx, mb, mb.outbound, msg); err != nil {
+		return err
+	}
+	mb.mirrorOutboundTap(msg)
+	return nil
 }
 
 func (mb *MessageBus) OutboundChan() <-chan OutboundMessage {
 	return mb.outbound
+}
+
+// SetOutboundTap registers an optional mirror consumer for outbound messages.
+// Pass nil to unregister. The tap channel is best-effort: when its buffer is
+// full, further messages are dropped rather than blocking the publisher.
+func (mb *MessageBus) SetOutboundTap(ch chan OutboundMessage) {
+	mb.outboundTapMu.Lock()
+	mb.outboundTap = ch
+	mb.outboundTapMu.Unlock()
+}
+
+// OutboundTap returns the current outbound tap channel, or nil when unset.
+func (mb *MessageBus) OutboundTap() <-chan OutboundMessage {
+	mb.outboundTapMu.RLock()
+	defer mb.outboundTapMu.RUnlock()
+	return mb.outboundTap
+}
+
+func (mb *MessageBus) mirrorOutboundTap(msg OutboundMessage) {
+	mb.outboundTapMu.RLock()
+	tap := mb.outboundTap
+	mb.outboundTapMu.RUnlock()
+	if tap == nil {
+		return
+	}
+	select {
+	case tap <- msg:
+	default:
+		// Drop for slow tap consumer (UI bridge keeps its own buffer).
+	}
 }
 
 func (mb *MessageBus) PublishOutboundMedia(ctx context.Context, msg OutboundMediaMessage) error {

@@ -1,8 +1,19 @@
 # LHT Engine — GSD 项目状态
 
-> 更新: 2026-08-04 10:51
-> 状态: 🟢 **全部完成**
+> 更新: 2026-08-04 14:10
+> 状态: 🟢 **全部完成 + v3.0.0 正式版已发布**
 > 来源: openspec `changes/lht-engine`
+
+## v3.0.0 正式版（2026-08-04 14:10）
+
+- Commit: `60815147`（W1-W6 全量交付 `11d3f6c0` + W7-W8 加固）
+- Tag: `v3.0.0`（annotated，已移动至 hardening commit）
+- W8 修复（N1-N4 全部闭合，W7 复审 7.5/10 → 正式版条件满足）：
+  - N1 P1: Shutdown 真正停止 goroutine（run() 7 处 select 加 ctx.Done()）
+  - N2 P1: lht_e2e_test.go 10 处 t.Cleanup(Shutdown)，覆盖 9/11 E2E
+  - N3 P2: insert 走完整重规划（plan=nil + PlanVersion++ + PLANNING），doPlanning 沿用版本
+  - N4 P2: doGrounding 保留内联计数并注明不复用 GroundingSession 理由
+- 验证：build ✅ / vet ✅ / 全量 283 PASS ✅ / E2E ×2 稳定 ✅
 
 ---
 

@@ -6,15 +6,14 @@ import "fmt"
 // Using string type for human-readable debugging and JSON serialization.
 type State string
 
-// The 11 lifecycle states as defined in the LHT spec.
+// The 7 lifecycle states after P0-2/P0-3/P0-4 gate removal.
+// GROUNDING / EVALUATING / REVIEWING / FINAL_APPROVAL were removed; old saves
+// holding those strings are normalized to PLANNING by the run loop's default
+// branch.
 const (
-	StateGrounding    State = "GROUNDING"
 	StatePlanning     State = "PLANNING"
 	StateWaitApproval State = "WAIT_APPROVAL"
 	StateExecuting    State = "EXECUTING"
-	StateEvaluating   State = "EVALUATING"
-	StateReviewing    State = "REVIEWING"
-	StateFinalApproval State = "FINAL_APPROVAL"
 	StateCompleted    State = "COMPLETED"
 	StatePaused       State = "PAUSED"
 	StateEscalated    State = "ESCALATED"
@@ -24,21 +23,17 @@ const (
 // ErrIllegalTransition is returned when a state transition is not allowed.
 var ErrIllegalTransition = fmt.Errorf("illegal state transition")
 
-// transitions defines all legal state transitions.
+// transitions defines all legal state transitions (7-state machine).
 // Terminal states (COMPLETED, ABORTED) have no entries.
-// PAUSED only lists ABORTED as a direct transition; the pre-pause state
-// is tracked separately by the engine (see PreviousState / ResumeToState).
+// PAUSED/ESCALATED resume via EXECUTING; the exact pre-pause/pre-escalation
+// state is tracked separately by the engine (PreviousState / EscalatedFrom).
 var transitions = map[State][]State{
-	StateGrounding:    {StatePlanning, StatePaused, StateAborted},
 	StatePlanning:     {StateWaitApproval, StatePaused, StateAborted},
 	StateWaitApproval: {StateExecuting, StatePlanning, StatePaused, StateAborted},
-	StateExecuting:    {StateEvaluating, StatePaused, StateEscalated, StateAborted},
-	StateEvaluating:   {StateReviewing, StateExecuting, StatePaused, StateEscalated, StateAborted},
-	StateReviewing:    {StateFinalApproval, StateExecuting, StateEscalated, StatePaused, StateAborted},
-	StateFinalApproval: {StateCompleted, StateExecuting, StatePaused, StateAborted},
+	StateExecuting:    {StateCompleted, StatePaused, StateEscalated, StateAborted},
 	// COMPLETED: terminal, no transitions
-	StatePaused: {StateAborted},
-	StateEscalated: {StateExecuting, StateEvaluating, StateReviewing, StateAborted},
+	StatePaused:    {StateExecuting, StateAborted},
+	StateEscalated: {StateExecuting, StateAborted},
 	// ABORTED: terminal, no transitions
 }
 
@@ -69,16 +64,12 @@ func IsTerminal(s State) bool {
 	return s == StateCompleted || s == StateAborted
 }
 
-// AllStates returns all 11 lifecycle states in declaration order.
+// AllStates returns all 7 lifecycle states in declaration order.
 func AllStates() []State {
 	return []State{
-		StateGrounding,
 		StatePlanning,
 		StateWaitApproval,
 		StateExecuting,
-		StateEvaluating,
-		StateReviewing,
-		StateFinalApproval,
 		StateCompleted,
 		StatePaused,
 		StateEscalated,

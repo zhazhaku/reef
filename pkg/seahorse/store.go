@@ -165,15 +165,35 @@ func (s *Store) getMessageTimeRange(ctx context.Context, convID int64) (time.Tim
 
 // --- Message Operations ---
 
+// SenderInfo carries the optional U4 sender metadata written alongside a
+// message. It is variadic to keep existing callers source-compatible; when
+// omitted the row uses the column defaults (sender ” / sender_type 'user').
+type SenderInfo struct {
+	Sender     string
+	SenderType string
+	// StepJSON holds the serialized UI agent step metadata (B-1). Empty for
+	// plain messages; existing callers that omit it keep the old behaviour.
+	StepJSON string
+}
+
 // AddMessage appends a message to a conversation.
-func (s *Store) AddMessage(ctx context.Context, convID int64, role, content, reasoningContent string, reasoningContentPresent bool, tokenCount int) (*Message, error) {
+func (s *Store) AddMessage(ctx context.Context, convID int64, role, content, reasoningContent string, reasoningContentPresent bool, tokenCount int, senderInfo ...SenderInfo) (*Message, error) {
 	rcPresent := 0
 	if reasoningContentPresent {
 		rcPresent = 1
 	}
+	sender, senderType := "", "user"
+	stepJSON := ""
+	if len(senderInfo) > 0 {
+		sender = senderInfo[0].Sender
+		if senderInfo[0].SenderType != "" {
+			senderType = senderInfo[0].SenderType
+		}
+		stepJSON = senderInfo[0].StepJSON
+	}
 	result, err := s.db.ExecContext(ctx,
-		"INSERT INTO messages (conversation_id, role, content, reasoning_content, reasoning_content_present, token_count) VALUES (?, ?, ?, ?, ?, ?)",
-		convID, role, content, reasoningContent, rcPresent, tokenCount,
+		"INSERT INTO messages (conversation_id, role, content, reasoning_content, reasoning_content_present, token_count, sender, sender_type, step_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		convID, role, content, reasoningContent, rcPresent, tokenCount, sender, senderType, stepJSON,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("add message: %w", err)
@@ -187,6 +207,9 @@ func (s *Store) AddMessage(ctx context.Context, convID int64, role, content, rea
 		ReasoningContent:        reasoningContent,
 		ReasoningContentPresent: reasoningContentPresent,
 		TokenCount:              tokenCount,
+		Sender:                  sender,
+		SenderType:              senderType,
+		StepJSON:                stepJSON,
 	}, nil
 }
 
@@ -225,6 +248,7 @@ func (s *Store) AddMessageWithParts(
 	reasoningContent string,
 	reasoningContentPresent bool,
 	tokenCount int,
+	senderInfo ...SenderInfo,
 ) (*Message, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -239,10 +263,17 @@ func (s *Store) AddMessageWithParts(
 	if reasoningContentPresent {
 		rcPresent = 1
 	}
+	sender, senderType := "", "user"
+	if len(senderInfo) > 0 {
+		sender = senderInfo[0].Sender
+		if senderInfo[0].SenderType != "" {
+			senderType = senderInfo[0].SenderType
+		}
+	}
 
 	result, err := tx.ExecContext(ctx,
-		"INSERT INTO messages (conversation_id, role, content, reasoning_content, reasoning_content_present, token_count) VALUES (?, ?, ?, ?, ?, ?)",
-		convID, role, readableContent, reasoningContent, rcPresent, tokenCount,
+		"INSERT INTO messages (conversation_id, role, content, reasoning_content, reasoning_content_present, token_count, sender, sender_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		convID, role, readableContent, reasoningContent, rcPresent, tokenCount, sender, senderType,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("add message: %w", err)
@@ -291,7 +322,7 @@ func (s *Store) AddMessageWithParts(
 
 // GetMessages retrieves messages for a conversation.
 func (s *Store) GetMessages(ctx context.Context, convID int64, limit int, beforeID int64) ([]Message, error) {
-	query := "SELECT message_id, conversation_id, role, content, reasoning_content, reasoning_content_present, token_count, created_at FROM messages WHERE conversation_id = ?"
+	query := "SELECT message_id, conversation_id, role, content, reasoning_content, reasoning_content_present, token_count, sender, sender_type, step_json, created_at FROM messages WHERE conversation_id = ?"
 	args := []any{convID}
 	if beforeID > 0 {
 		query += " AND message_id < ?"
@@ -322,6 +353,9 @@ func (s *Store) GetMessages(ctx context.Context, convID int64, limit int, before
 			&msg.ReasoningContent,
 			&rcPresent,
 			&msg.TokenCount,
+			&msg.Sender,
+			&msg.SenderType,
+			&msg.StepJSON,
 			&createdAt,
 		); err != nil {
 			return nil, err
@@ -361,9 +395,9 @@ func (s *Store) GetMessageByID(ctx context.Context, messageID int64) (*Message, 
 	var createdAt string
 	var rcPresent int
 	err := s.db.QueryRowContext(ctx,
-		"SELECT message_id, conversation_id, role, content, reasoning_content, reasoning_content_present, token_count, created_at FROM messages WHERE message_id = ?",
+		"SELECT message_id, conversation_id, role, content, reasoning_content, reasoning_content_present, token_count, sender, sender_type, step_json, created_at FROM messages WHERE message_id = ?",
 		messageID,
-	).Scan(&msg.ID, &msg.ConversationID, &msg.Role, &msg.Content, &msg.ReasoningContent, &rcPresent, &msg.TokenCount, &createdAt)
+	).Scan(&msg.ID, &msg.ConversationID, &msg.Role, &msg.Content, &msg.ReasoningContent, &rcPresent, &msg.TokenCount, &msg.Sender, &msg.SenderType, &msg.StepJSON, &createdAt)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("message %d not found", messageID)
 	}
@@ -560,7 +594,7 @@ func (s *Store) LinkSummaryToMessages(ctx context.Context, summaryID string, mes
 // GetSummarySourceMessages retrieves source messages for a summary.
 func (s *Store) GetSummarySourceMessages(ctx context.Context, summaryID string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT m.message_id, m.conversation_id, m.role, m.content, m.reasoning_content, m.reasoning_content_present, m.token_count, m.created_at
+		`SELECT m.message_id, m.conversation_id, m.role, m.content, m.reasoning_content, m.reasoning_content_present, m.token_count, m.sender, m.sender_type, m.step_json, m.created_at
 		 FROM summary_messages sm
 		 JOIN messages m ON m.message_id = sm.message_id
 		 WHERE sm.summary_id = ?
@@ -585,6 +619,9 @@ func (s *Store) GetSummarySourceMessages(ctx context.Context, summaryID string) 
 			&msg.ReasoningContent,
 			&rcPresent,
 			&msg.TokenCount,
+			&msg.Sender,
+			&msg.SenderType,
+			&msg.StepJSON,
 			&createdAt,
 		); err != nil {
 			return nil, err

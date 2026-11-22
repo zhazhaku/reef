@@ -1,17 +1,17 @@
 {
   "test_name": "task_list_c10",
-  "timestamp": "2026-04-27T22:42:47Z",
+  "timestamp": "2026-08-03T17:07:17Z",
   "config": {
     "concurrency": 10,
     "total_tasks": 200,
-    "server_addr": "127.0.0.1:43943"
+    "server_addr": "127.0.0.1:46103"
   },
   "results": {
-    "duration_ms": 3600,
-    "throughput_ops": 55.55555555555556,
-    "latency_p50_ms": 17,
-    "latency_p95_ms": 32,
-    "latency_p99_ms": 39,
+    "duration_ms": 1909,
+    "throughput_ops": 104.76689366160294,
+    "latency_p50_ms": 8,
+    "latency_p95_ms": 24,
+    "latency_p99_ms": 26,
     "error_count": 0,
     "error_rate": 0
   }

@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -264,4 +265,492 @@ func buildFinalCard(answer, reasoningSummary string) (string, error) {
 		return "", err
 	}
 	return string(data), nil
+}
+
+// deepPanelHeader builds the collapsible_panel header map shared by the deep
+// thinking cards. The user can tap the title to expand/collapse natively.
+func deepPanelHeader() map[string]any {
+	return map[string]any{
+		"title": map[string]any{
+			"tag":     "plain_text",
+			"content": "💭 思考过程",
+		},
+		"vertical_align":      "center",
+		"icon":                map[string]any{"tag": "standard_icon", "token": "down-small-ccm_outlined", "size": "16px 16px"},
+		"icon_position":       "right",
+		"icon_expanded_angle": -180,
+	}
+}
+
+// buildDeepThinkingCard builds a progressive thinking card using the native
+// Feishu JSON 2.0 collapsible_panel container. reasoning is the FULLY
+// accumulated reasoning text (not just the latest increment); expanded=true is
+// used while thinking is in progress so the user can watch the chain of thought
+// in real time and collapse it manually.
+func buildDeepThinkingCard(reasoning string, expanded bool) (string, error) {
+	// Truncate reasoning to a reasonable length (same limit as buildThinkingCard)
+	// to stay well under the 30KB card size cap.
+	reasoningRunes := []rune(reasoning)
+	const maxRunes = 4500
+	if len(reasoningRunes) > maxRunes {
+		reasoning = string(reasoningRunes[:maxRunes-3]) + "..."
+	}
+
+	card := map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": "🤔 深度思考",
+			},
+			"template": "blue",
+		},
+		"body": map[string]any{
+			"elements": []map[string]any{
+				{
+					"tag":      "collapsible_panel",
+					"expanded": expanded,
+					"header":   deepPanelHeader(),
+					"border": map[string]any{
+						"color":         "grey",
+						"corner_radius": "5px",
+					},
+					"elements": []map[string]any{
+						{
+							"tag":     "markdown",
+							"content": reasoning,
+						},
+					},
+				},
+			},
+		},
+	}
+	data, err := json.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// buildDeepFinalCard builds the final card for a deep thinking response: the
+// answer is shown as the primary markdown element and a condensed reasoning
+// summary is placed inside a collapsible_panel (expanded=false, collapsed by
+// default) so the user can expand the full chain of thought on demand.
+func buildDeepFinalCard(answer, reasoningSummary string) (string, error) {
+	elements := []map[string]any{
+		{
+			"tag":     "markdown",
+			"content": answer,
+		},
+	}
+
+	if strings.TrimSpace(reasoningSummary) != "" {
+		// Truncate reasoning summary (same limit as buildFinalCard)
+		summaryRunes := []rune(reasoningSummary)
+		const maxSummaryRunes = 800
+		if len(summaryRunes) > maxSummaryRunes {
+			reasoningSummary = string(summaryRunes[:maxSummaryRunes-3]) + "..."
+		}
+
+		elements = append(elements, map[string]any{
+			"tag":      "collapsible_panel",
+			"expanded": false,
+			"header":   deepPanelHeader(),
+			"border": map[string]any{
+				"color":         "grey",
+				"corner_radius": "5px",
+			},
+			"elements": []map[string]any{
+				{
+					"tag":     "markdown",
+					"content": reasoningSummary,
+				},
+			},
+		})
+	}
+
+	card := map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": "🤔 深度思考",
+			},
+			"template": "blue",
+		},
+		"body": map[string]any{
+			"elements": elements,
+		},
+	}
+	data, err := json.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// ToolStepCard describes one tool execution step rendered in the deep
+// thinking card. Status is one of "running" / "completed" / "error".
+type ToolStepCard struct {
+	Name   string // 工具名
+	Status string // running / completed / error
+	Args   string // 参数预览（截断）
+	Result string // 结果摘要（截断；仅 completed/error 时）
+}
+
+// stepStatusLabel maps a ToolStepCard status to its rendered label.
+func stepStatusLabel(status string) string {
+	switch status {
+	case "running":
+		return "⏳ 执行中"
+	case "error":
+		return "❌ 失败"
+	default:
+		return "✅ 完成"
+	}
+}
+
+// truncateRunes keeps at most max runes of s (appending "..." when truncated).
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max <= 3 {
+		return string(r[:max])
+	}
+	return string(r[:max-3]) + "..."
+}
+
+// renderToolSteps renders the tool execution steps as a markdown block. Each
+// step shows the tool name + status and a json code block with the truncated
+// args/result. The whole block is truncated to maxToolStepsRunes to keep the
+// card well under Feishu size limits.
+func renderToolSteps(steps []ToolStepCard) string {
+	const maxArgRunes = 200
+	const maxToolStepsRunes = 3000
+
+	var b strings.Builder
+	for _, s := range steps {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("🔧 `" + s.Name + "` " + stepStatusLabel(s.Status))
+		if strings.TrimSpace(s.Args) != "" {
+			b.WriteString("\n```json\n" + truncateRunes(s.Args, maxArgRunes) + "\n```")
+		}
+		if strings.TrimSpace(s.Result) != "" {
+			b.WriteString("\n```json\n" + truncateRunes(s.Result, maxArgRunes) + "\n```")
+		}
+	}
+
+	out := b.String()
+	outRunes := []rune(out)
+	if len(outRunes) > maxToolStepsRunes {
+		out = string(outRunes[:maxToolStepsRunes-3]) + "..."
+	}
+	return out
+}
+
+// buildDeepThinkingCardWithSteps builds the deep thinking card with an optional
+// tool execution section. body.elements = [collapsible_panel(思考过程)] plus, when
+// steps is non-empty, a "执行过程" heading markdown and the rendered steps
+// markdown. With empty steps the rendered card is identical to Phase 1's
+// buildDeepThinkingCard (no execution area).
+func buildDeepThinkingCardWithSteps(reasoning string, steps []ToolStepCard, expanded bool) (string, error) {
+	reasoningRunes := []rune(reasoning)
+	const maxRunes = 4500
+	if len(reasoningRunes) > maxRunes {
+		reasoning = string(reasoningRunes[:maxRunes-3]) + "..."
+	}
+
+	elements := []map[string]any{
+		{
+			"tag":      "collapsible_panel",
+			"expanded": expanded,
+			"header":   deepPanelHeader(),
+			"border": map[string]any{
+				"color":         "grey",
+				"corner_radius": "5px",
+			},
+			"elements": []map[string]any{
+				{
+					"tag":     "markdown",
+					"content": reasoning,
+				},
+			},
+		},
+	}
+
+	if len(steps) > 0 {
+		elements = append(elements,
+			map[string]any{
+				"tag":     "markdown",
+				"content": "\n\n---\n**执行过程**",
+			},
+			map[string]any{
+				"tag":     "markdown",
+				"content": renderToolSteps(steps),
+			},
+		)
+	}
+
+	card := map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": "🤔 深度思考",
+			},
+			"template": "blue",
+		},
+		"body": map[string]any{
+			"elements": elements,
+		},
+	}
+	data, err := json.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// buildDeepFinalCardWithSteps builds the final deep thinking card with an
+// optional tool execution section: [answer markdown, collapsible_panel(思考过程),
+// 执行过程区]. When steps is empty the structure matches Phase 1's
+// buildDeepFinalCard (answer + collapsible panel only).
+func buildDeepFinalCardWithSteps(answer, reasoningSummary string, steps []ToolStepCard) (string, error) {
+	elements := []map[string]any{
+		{
+			"tag":     "markdown",
+			"content": answer,
+		},
+	}
+
+	if strings.TrimSpace(reasoningSummary) != "" {
+		summaryRunes := []rune(reasoningSummary)
+		const maxSummaryRunes = 800
+		if len(summaryRunes) > maxSummaryRunes {
+			reasoningSummary = string(summaryRunes[:maxSummaryRunes-3]) + "..."
+		}
+
+		elements = append(elements, map[string]any{
+			"tag":      "collapsible_panel",
+			"expanded": false,
+			"header":   deepPanelHeader(),
+			"border": map[string]any{
+				"color":         "grey",
+				"corner_radius": "5px",
+			},
+			"elements": []map[string]any{
+				{
+					"tag":     "markdown",
+					"content": reasoningSummary,
+				},
+			},
+		})
+	}
+
+	if len(steps) > 0 {
+		elements = append(elements,
+			map[string]any{
+				"tag":     "markdown",
+				"content": "\n\n---\n**执行过程**",
+			},
+			map[string]any{
+				"tag":     "markdown",
+				"content": renderToolSteps(steps),
+			},
+		)
+	}
+
+	card := map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": "🤔 深度思考",
+			},
+			"template": "blue",
+		},
+		"body": map[string]any{
+			"elements": elements,
+		},
+	}
+	data, err := json.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// parseToolFeedbackStep extracts a ToolStepCard from a tool_feedback message.
+// The content format (see utils.FormatToolFeedbackMessage) puts the tool name
+// on the first line ("🔧 `name`" or "🔧 name") and the JSON args preview in a
+// ```json ... ``` code block. The step always starts in "running" status.
+func parseToolFeedbackStep(content string) ToolStepCard {
+	step := ToolStepCard{Status: "running"}
+
+	firstLine := content
+	if idx := strings.Index(content, "\n"); idx >= 0 {
+		firstLine = content[:idx]
+	}
+	firstLine = strings.TrimSpace(firstLine)
+	firstLine = strings.TrimPrefix(firstLine, "\U0001f527") // 🔧
+	firstLine = strings.TrimSpace(firstLine)
+	firstLine = strings.Trim(firstLine, "`")
+	step.Name = strings.TrimSpace(firstLine)
+
+	// Extract the JSON args preview code block if present.
+	if start := strings.Index(content, "```json"); start >= 0 {
+		start += len("```json")
+		if end := strings.Index(content[start:], "```"); end >= 0 {
+			args := strings.TrimSpace(content[start : start+end])
+			if args != "" {
+				step.Args = args
+			}
+		}
+	}
+	return step
+}
+
+// hasRunningStep reports whether any step is still in "running" status.
+func hasRunningStep(steps []ToolStepCard) bool {
+	for _, s := range steps {
+		if s.Status == "running" {
+			return true
+		}
+	}
+	return false
+}
+
+// markLastRunningStepCompleted flips the last "running" step to "completed"
+// and attaches a truncated result summary (≤200 runes) taken from the message
+// that follows the tool execution.
+func markLastRunningStepCompleted(steps *[]ToolStepCard, resultContent string) {
+	if steps == nil {
+		return
+	}
+	for i := len(*steps) - 1; i >= 0; i-- {
+		if (*steps)[i].Status == "running" {
+			(*steps)[i].Status = "completed"
+			(*steps)[i].Result = truncateRunes(strings.TrimSpace(resultContent), 200)
+			return
+		}
+	}
+}
+
+// toggleThoughtValue is the card callback action name used by the deep
+// thinking card toggle button (Phase 3).
+const toggleThoughtValue = "toggle_thought"
+
+// withCardActions appends a callback button actions section to an existing
+// card JSON (top-level "actions"). The button toggles the thought panel via a
+// card.action.trigger callback. expanded controls the button label ("收拢思考"
+// when the panel is currently expanded; "展开思考" / "展开完整思考" when
+// collapsed — final cards use "展开完整思考"). The callback value carries
+// {action: "toggle_thought", chat_id, msg_id}.
+func withCardActions(cardContent string, chatID, msgID string, expanded, final bool) (string, error) {
+	var card map[string]any
+	if err := json.Unmarshal([]byte(cardContent), &card); err != nil {
+		return "", err
+	}
+
+	label := "收拢思考"
+	if !expanded {
+		label = "展开思考"
+		if final {
+			label = "展开完整思考"
+		}
+	}
+
+	// value carries chat_id and (when known) msg_id. At create time the
+	// message id is not yet returned, so it is omitted and the card callback
+	// handler falls back to CardAction.OpenMessageID — this lets the toggle
+	// button be attached during the create itself (P2-2: one-shot create, no
+	// extra PATCH just to append the button).
+	value := map[string]any{
+		"action":  toggleThoughtValue,
+		"chat_id": chatID,
+	}
+	if msgID != "" {
+		value["msg_id"] = msgID
+	}
+
+	// Feishu card JSON 2.0: NO top-level "actions", NO "tag":"action"
+	// container (removed in 2.0) — buttons are plain body.elements, and
+	// the callback config field is "behaviors" (array), not "behavior".
+	body, ok := card["body"].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("card has no body object")
+	}
+	elements, ok := body["elements"].([]map[string]any)
+	if !ok {
+		// fallback for JSON-decoded []any
+		raw, ok := body["elements"].([]any)
+		if !ok {
+			return "", fmt.Errorf("card body has no elements array")
+		}
+		for _, e := range raw {
+			if em, ok := e.(map[string]any); ok {
+				elements = append(elements, em)
+			}
+		}
+	}
+	elements = append(elements, map[string]any{
+		"tag": "button",
+		"text": map[string]any{
+			"tag":     "plain_text",
+			"content": label,
+		},
+		"type": "primary",
+		"behaviors": []map[string]any{
+			{
+				"type":  "callback",
+				"value": value,
+			},
+		},
+	})
+	body["elements"] = elements
+
+	data, err := json.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// setCardPanelExpanded updates the collapsible_panel element's expanded
+// attribute in an existing card JSON. It walks body.elements for the first
+// element with tag "collapsible_panel" and sets its "expanded" field. If the
+// card cannot be parsed or no panel is found, the original content is returned
+// unchanged (no error) so the card stays valid.
+func setCardPanelExpanded(cardContent string, expanded bool) string {
+	var card map[string]any
+	if err := json.Unmarshal([]byte(cardContent), &card); err != nil {
+		return cardContent
+	}
+	body, ok := card["body"].(map[string]any)
+	if !ok {
+		return cardContent
+	}
+	elements, ok := body["elements"].([]any)
+	if !ok {
+		return cardContent
+	}
+	for _, el := range elements {
+		m, ok := el.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tag, _ := m["tag"].(string); tag == "collapsible_panel" {
+			m["expanded"] = expanded
+			break
+		}
+	}
+	data, err := json.Marshal(card)
+	if err != nil {
+		return cardContent
+	}
+	return string(data)
 }

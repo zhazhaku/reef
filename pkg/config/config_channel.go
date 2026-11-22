@@ -34,6 +34,7 @@ const (
 	ChannelWhatsAppNative = "whatsapp_native"
 	ChannelTeamsWebHook   = "teams_webhook"
 	ChannelSwarm          = "swarm"
+	ChannelUI             = "ui"
 )
 
 func initChannel() {
@@ -503,33 +504,41 @@ func validateSingletonChannels(channels ChannelsConfig) error {
 
 // SwarmSettings configures the Reef SwarmChannel.
 type SwarmSettings struct {
-	Enabled           bool     `json:"enabled"`
-	Mode              string   `json:"mode,omitempty"`                // "server" | "client" (default)
-	ServerURL         string   `json:"server_url,omitempty"`          // Client mode: WebSocket server URL
-	Token             string   `json:"token,omitempty"`
-	ClientID          string   `json:"client_id,omitempty"`
-	Role              string   `json:"role,omitempty"`                // Client mode
-	Skills            []string `json:"skills,omitempty"`              // Client mode
-	Providers         []string `json:"providers,omitempty"`           // Client mode
-	Capacity          int      `json:"capacity,omitempty"`            // Client mode
-	HeartbeatInterval int      `json:"heartbeat_interval,omitempty"`  // Client mode
-	WSAddr            string   `json:"ws_addr,omitempty"`             // Server mode: WebSocket listen address
-	AdminAddr         string   `json:"admin_addr,omitempty"`          // Server mode: Admin HTTP listen address
-	MaxQueue          int      `json:"max_queue,omitempty"`           // Server mode
-	MaxEscalations    int      `json:"max_escalations,omitempty"`     // Server mode
-	WebhookURLs       []string `json:"webhook_urls,omitempty"`        // Server mode: escalation alert webhooks (legacy)
-	StoreType         string   `json:"store_type,omitempty"`          // Server mode: "memory" (default) or "sqlite"
-	StorePath         string   `json:"store_path,omitempty"`          // Server mode: SQLite database file path
-	Strategy          string   `json:"strategy,omitempty"`            // Server mode: "least_load" (default) | "round_robin" | "affinity"
-	DefaultTimeoutMs  int64    `json:"default_timeout_ms,omitempty"`  // Server mode: default task timeout in ms (0 = 5min)
-	TimeoutScanSec    int      `json:"timeout_scan_sec,omitempty"`    // Server mode: timeout scanner interval in sec (0 = 10s)
-	StarvationBoostMs int64    `json:"starvation_boost_ms,omitempty"` // Server mode: starvation boost threshold in ms (0 = disabled)
-	TLSEnabled        bool     `json:"tls_enabled,omitempty"`         // Enable TLS for server/client
-	TLSCertFile       string   `json:"tls_cert_file,omitempty"`       // TLS certificate file
-	TLSKeyFile        string   `json:"tls_key_file,omitempty"`        // TLS key file
-	TLSCAFile         string   `json:"tls_ca_file,omitempty"`         // Custom CA certificate file
-	TLSSkipVerify     bool     `json:"tls_skip_verify,omitempty"`     // Skip TLS verification (dev only)
-	Notifications     []NotificationConfig `json:"notifications,omitempty"` // Notification channels
+	Enabled           bool                 `json:"enabled"`
+	Mode              string               `json:"mode,omitempty"`       // "server" | "client" (default)
+	ServerURL         string               `json:"server_url,omitempty"` // Client mode: WebSocket server URL
+	Token             string               `json:"token,omitempty"`
+	ClientID          string               `json:"client_id,omitempty"`
+	Role              string               `json:"role,omitempty"`                // Client mode
+	Skills            []string             `json:"skills,omitempty"`              // Client mode
+	Providers         []string             `json:"providers,omitempty"`           // Client mode
+	Capacity          int                  `json:"capacity,omitempty"`            // Client mode
+	HeartbeatInterval int                  `json:"heartbeat_interval,omitempty"`  // Client mode
+	WSAddr            string               `json:"ws_addr,omitempty"`             // Server mode: WebSocket listen address
+	AdminAddr         string               `json:"admin_addr,omitempty"`          // Server mode: Admin HTTP listen address
+	MaxQueue          int                  `json:"max_queue,omitempty"`           // Server mode
+	MaxEscalations    int                  `json:"max_escalations,omitempty"`     // Server mode
+	WebhookURLs       []string             `json:"webhook_urls,omitempty"`        // Server mode: escalation alert webhooks (legacy)
+	StoreType         string               `json:"store_type,omitempty"`          // Server mode: "memory" (default) or "sqlite"
+	StorePath         string               `json:"store_path,omitempty"`          // Server mode: SQLite database file path
+	Strategy          string               `json:"strategy,omitempty"`            // Server mode: "least_load" (default) | "round_robin" | "affinity"
+	DefaultTimeoutMs  int64                `json:"default_timeout_ms,omitempty"`  // Server mode: default task timeout in ms (0 = 5min)
+	TimeoutScanSec    int                  `json:"timeout_scan_sec,omitempty"`    // Server mode: timeout scanner interval in sec (0 = 10s)
+	StarvationBoostMs int64                `json:"starvation_boost_ms,omitempty"` // Server mode: starvation boost threshold in ms (0 = disabled)
+	TLSEnabled        bool                 `json:"tls_enabled,omitempty"`         // Enable TLS for server/client
+	TLSCertFile       string               `json:"tls_cert_file,omitempty"`       // TLS certificate file
+	TLSKeyFile        string               `json:"tls_key_file,omitempty"`        // TLS key file
+	TLSCAFile         string               `json:"tls_ca_file,omitempty"`         // Custom CA certificate file
+	TLSSkipVerify     bool                 `json:"tls_skip_verify,omitempty"`     // Skip TLS verification (dev only)
+	Notifications     []NotificationConfig `json:"notifications,omitempty"`       // Notification channels
+}
+
+// UISettings configures the UI channel (server-side in-process channel for
+// browser chat sessions). It currently carries no platform-specific fields;
+// the struct exists so the channel type is configurable and decodable like
+// every other channel.
+type UISettings struct {
+	Enabled bool `json:"enabled"`
 }
 
 // NotificationConfig configures a notification channel.
@@ -542,8 +551,8 @@ type NotificationConfig struct {
 	SMTPPort   int      `json:"smtp_port,omitempty"`   // SMTP port
 	From       string   `json:"from,omitempty"`        // SMTP from address
 	To         []string `json:"to,omitempty"`          // SMTP recipients
-	Username   string   `json:"username,omitempty"`     // SMTP username
-	Password   string   `json:"password,omitempty"`     // SMTP password
+	Username   string   `json:"username,omitempty"`    // SMTP username
+	Password   string   `json:"password,omitempty"`    // SMTP password
 }
 
 // BaseFieldNames are JSON keys that belong to Channel, not to channel-specific settings.
@@ -670,6 +679,7 @@ var channelSettingsFactory = map[string]any{
 	ChannelPico:           (PicoSettings{}),
 	ChannelPicoClient:     (PicoClientSettings{}),
 	ChannelSwarm:          (SwarmSettings{}),
+	ChannelUI:             (UISettings{}),
 	ChannelTelegram:       (TelegramSettings{}),
 	ChannelDiscord:        (DiscordSettings{}),
 	ChannelFeishu:         (FeishuSettings{}),

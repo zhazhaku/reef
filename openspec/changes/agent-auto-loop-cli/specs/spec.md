@@ -86,7 +86,32 @@ Then:  Orchestrator 等待当前任务完成后停止循环
 Given: 自动模式 loop=N
 When:  N 次循环完成
 Then:  Orchestrator 自动退出自动模式
+
+Given: 用户处于 ModeAuto
+When:  发送普通消息（非命令）
+Then:  消息入队（携带 Channel/ChatID），并立即回复
+       "任务已加入队列（队列深度: %d）"（队列深度来自 orchestrator.QueueDepth()）
+       周期 ticker 驱动 PollQueue 自动处理，无需手动 /auto step
+
+Given: Orchestrator 正在执行队列任务
+When:  ProcessFunc 执行完成并返回结果
+Then:  结果通过 OnResult 投递回原用户会话（channel/chatID 来自队列任务）
+       历史记录追加一条 completed
+
+Given: Orchestrator 正在执行队列任务
+When:  ProcessFunc 返回错误
+Then:  通过 OnResult 投递 "任务执行失败：<error>"
+       历史记录追加一条 failed（含 ErrorMessage）
+
+Given: 自动模式刚切换到 ModeAuto
+When:  orchestrator 初始化完成
+Then:  Start() 已被调用，后台 ticker goroutine 每 1s 产生脉冲，
+       AgentLoop.Run 的 `case <-orchestrator.Tick()` 可被触发
 ```
+
+> **审查修正 (Bug 4/5/6)**: 原设计未覆盖——队列执行结果必须回传（OnResult）、
+> 入队必须有确认回复、ticker 必须有后台 goroutine 周期驱动（Start()）。
+> 缺失这三个环节会导致用户看到 "Task queued" 后无任何后续响应。
 
 ## S3: CLI 命令入口
 
@@ -125,7 +150,20 @@ Then:  切换到自动模式，显示当前队列和 client 状态
 Given: 用户在自动模式
 When:  输入 /auto stop
 Then:  当前任务完成后停止循环，启动 Scaler 空闲清理
+
+Given: 用户输入 /auto mode auto
+When:  模式切换完成
+Then:  modeStore 持久化为 "auto"（后续重启/消息处理读取到 ModeAuto）
+       orchestrator.GetMode() 同步为 ModeAuto（双写一致）
+
+Given: 用户输入 /auto mode manual
+When:  模式切换完成
+Then:  modeStore 持久化为 "manual"，orchestrator 同步为 ModeManual
 ```
+
+> **审查修正 (Bug 2)**: `/auto mode` 切换必须**双写**——先 `modeStore.SetMode(convID, target)`
+> 持久化，再 `orch.SetMode(target)` 同步内部状态。否则 Run() 从 modeStore 读取的
+> 永远是旧模式，Auto 拦截永不触发。
 
 ## S4: 任务队列 + DAG 依赖
 
@@ -357,3 +395,85 @@ Then:  应输入 /auto mode chat 切换到聊天模式
 | 凭证隔离 | Spawn 的子进程只能访问其任务的 API Key，不能读取父进程完整 .security.yml |
 | 进程隔离 | 子进程不能 kill 父进程或其他子进程 |
 | 文件清理 | 子进程退出后临时 REEF_HOME 目录被彻底删除（含 config/.security） |
+
+## S12: 审查修正规格（Auto Loop 模式执行链路完整性）
+
+> 本规格由 2026-07-30 审查报告（`auto-loop-bug-review.md`，7 个 Bug）驱动，
+> 补充原 S1-S11 未覆盖的执行链路要求，确保 Auto Loop 模式端到端可用。
+
+### 12.1 模式存储必须识别 auto/manual（Bug 1）
+
+```
+Given: modeStore.GetMode(ctx, convID) 被调用
+When:  存储的模式字符串为 "auto" / "manual" / "hermes" / "chat"
+Then:  分别返回 ModeAuto / ModeManual / ModeHermes / ModeChat
+       （不再 fall through 到 ModeChat）
+```
+
+### 12.2 模式切换双写持久化（Bug 2）
+
+```
+Given: 用户执行 /auto mode auto 或 /auto mode manual
+When:  命令处理完成
+Then:  modeStore.SetMode(convID, target) 已持久化
+       orchestrator.SetMode(target) 已同步
+       AgentLoop.Run() 从 modeStore 读取到新模式并生效
+```
+
+### 12.3 模式切换命令支持 auto/manual（Bug 3）
+
+```
+Given: 用户输入 /auto 或 /manual（或自然语言 "auto"/"manual"）
+When:  detectModeCommand 识别为 ModeCmdSwitchToAuto / ModeCmdSwitchToManual
+Then:  handleConversationModeSwitch 进入对应分支
+       （不再落入 default: return false）
+```
+
+### 12.4 执行结果必须回传（Bug 4）
+
+```
+Given: ProcessQueue 出队一条任务
+When:  ProcessFunc 执行完成
+Then:  (result, err) 被接收
+       result 通过 OnResult(channel, chatID, result) 投递回原会话
+       history 追加 completed/failed 记录
+       /auto history 可查询到该记录（而非 "No task history."）
+```
+
+### 12.5 入队必须有确认回复（Bug 5）
+
+```
+Given: Auto 模式拦截一条普通消息并入队
+When:  入队完成
+Then:  立即回复 "任务已加入队列（队列深度: %d）"
+       （与 design.md §4 / 实际代码文案统一；不再静默 continue，
+       用户能看到消息已被接收，并知晓当前队列积压情况）
+```
+
+### 12.6 ticker 必须周期驱动（Bug 6）
+
+```
+Given: AutoLoopOrchestrator 被创建
+When:  AgentLoop 初始化完成
+Then:  Start() 已被调用（后台 goroutine 每 1s 向 tickerCh 推送）
+       AgentLoop.Run() 的 case <-orchestrator.Tick() 可被周期触发
+       /auto run 入队后自动执行（无需先 /auto step）
+```
+
+### 12.7 移除死代码（Bug 7）
+
+```
+Given: conversation_mode.go 中的 HandleModeSwitch
+Then:  被 handleConversationModeSwitch 调用（统一回复文本来源），
+       不再作为无人调用的死代码存在
+```
+
+### 12.8 队列任务携带渠道信息（结果投递修正）
+
+```
+Given: 用户从 feishu/telegram 等真实渠道提交 /auto run 或普通消息
+When:  任务入队
+Then:  QueuedTask 携带 channel/chatID（非硬编码 "cli"/"auto"）
+       ProcessFunc 执行完成后结果投递到真实渠道，
+       不再出现 "channel cli not found" 投递失败
+```

@@ -32,13 +32,13 @@ func newWiredAutoRT() *Runtime {
 				"plan_status":      "active",
 			}
 		},
-		SetAutoMode: func(newMode string) (string, error) {
+		SetAutoMode: func(_, _, newMode string) (string, error) {
 			old := mode
 			mode = newMode
 			return old, nil
 		},
 		SetAutoLoopCount: func(count int) {},
-		EnqueueAutoMessage: func(instruction string) {
+		EnqueueAutoMessage: func(_, _, instruction string) {
 			queue = append(queue, instruction)
 		},
 		RunAutoStep: func() {},
@@ -300,9 +300,9 @@ func TestAutoQueue_Empty(t *testing.T) {
 
 func TestAutoQueue_NonEmpty(t *testing.T) {
 	rt := newWiredAutoRT()
-	rt.EnqueueAutoMessage("task one")
-	rt.EnqueueAutoMessage("task two")
-	rt.EnqueueAutoMessage("task three")
+	rt.EnqueueAutoMessage("test", "test", "task one")
+	rt.EnqueueAutoMessage("test", "test", "task two")
+	rt.EnqueueAutoMessage("test", "test", "task three")
 	reply := execAutoCmd(t, rt, "/auto queue")
 	// Queue listing should contain messages
 	if !contains(reply, "task one") {
@@ -448,7 +448,7 @@ func TestAutoMode_IdleDisplay(t *testing.T) {
 
 func TestAutoMode_SetAutoFailure(t *testing.T) {
 	rt := newWiredAutoRT()
-	rt.SetAutoMode = func(mode string) (string, error) {
+	rt.SetAutoMode = func(_, _, mode string) (string, error) {
 		return "", fmt.Errorf("cannot switch while running")
 	}
 	reply := execAutoCmd(t, rt, "/auto mode manual")

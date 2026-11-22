@@ -7,6 +7,7 @@ package lht
 
 import (
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,6 +25,27 @@ import (
 type CommandRunner interface {
 	Run(name string, args ...string) ([]byte, error)
 }
+
+// ────────────────────────────────────────────────────────────
+// OSCommandRunner — real exec runner via os/exec.
+// ────────────────────────────────────────────────────────────
+
+// OSCommandRunner runs commands directly via os/exec.Command without a
+// shell, merging stdout and stderr into the returned output.
+type OSCommandRunner struct{}
+
+// NewOSCommandRunner creates a real command runner backed by os/exec.
+func NewOSCommandRunner() *OSCommandRunner { return &OSCommandRunner{} }
+
+// Run executes name with args using exec.Command, returns merged
+// stdout+stderr output and any execution error.
+func (r *OSCommandRunner) Run(name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	return cmd.CombinedOutput()
+}
+
+// Compile-time interface assertion.
+var _ CommandRunner = (*OSCommandRunner)(nil)
 
 // ────────────────────────────────────────────────────────────
 // RoleClient — a loaded role with its config and runner.
@@ -168,12 +190,16 @@ func (rm *RoleManager) BuildCommandArgs(cfg *role.Config, token, server, reefHom
 // ────────────────────────────────────────────────────────────
 
 // Launch starts the role client process using the configured runner.
-// If the runner is nil, this is a no-op (real exec not wired yet; see W4B).
+// If the runner is nil, a real OSCommandRunner is installed automatically
+// (no silent no-op) and the reef agent process is launched with:
+//
+//	reef agent --role <name> [--skills a,b] [--server ...] [--token ...]
+//
+// with REEF_HOME=<reefHome> passed as the first argument.
 func (rc *RoleClient) Launch(token, server, reefHome string) error {
 	if rc.Runner == nil {
-		// Real exec not yet wired; W4B will integrate with the actual reef
-		// agent launch path.
-		return nil
+		// P0-03: install the real exec runner instead of silently no-op'ing.
+		rc.Runner = NewOSCommandRunner()
 	}
 
 	args := []string{

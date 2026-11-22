@@ -1,5 +1,11 @@
 # Agent Auto Loop Orchestrator — 实施任务清单
 
+> **审查修正 (P1-4)**: 本文件为 **openspec 规划文档（实施计划）**，不保证逐项与代码进度同步。
+> 截至 2026-08-01，核心实现已完成并通过测试（auto_orchestrator.go / client_pool.go /
+> auto_planner.go / auto_healer.go / auto_scaler.go / cmd_auto.go 等 13 个源文件，
+> 124 项 auto 测试全部通过，已发布 v2.0.0）。Phase 1-5 大部分任务已在实现中完成，
+> 未逐项勾选；`- [x]` 表示经审查确认已完成的项，`- [ ]` 表示仍待办或需回归验证的项。
+
 ## Phase 1: 核心数据类型 + ConversationMode 扩展
 
 ### 1.1 ConversationMode 扩展
@@ -228,12 +234,24 @@ checkDAG 依赖解锁（Orchestrator.PollQueue 调用）:
 ### 8.2 Run() 修改
 - [ ] Run() 中增加 `case <-al.orchestrator.Tick()` — 1s 定时轮询
 - [ ] Run() 中增加 `case <-al.orchestrator.Done()` — 完成回调
-- [ ] Inbound 消息处理路由：Auto/Manual 模式非命令消息 → orchestrator.EnqueueMessage
+- [ ] Inbound 消息处理路由：Auto/Manual 模式非命令消息 → orchestrator.EnqueueMessage(channel, chatID, content)
+- [ ] **审查修正 (Bug 1/2)**: 模式判断从 `modeStore.GetMode(convID)` 读取（而非仅 orchestrator.GetMode()），确保持久化状态生效
+- [ ] **审查修正 (Bug 5)**: 入队后立即回复 "任务已入队: <前100字符>"，不静默 continue
 - [ ] Manual 模式下发送等待提示
 
 ### 8.3 初始化
 - [ ] `pkg/agent/agent_init.go`：`NewAgentLoop()` 中创建 AutoLoopOrchestrator
 - [ ] 注入 scheduler, registry, eventBus 依赖
+- [ ] **审查修正 (Bug 4)**: wiring `orchestrator.ProcessFunc` → `al.ProcessDirectWithChannel(...)`（接收返回值）
+- [ ] **审查修正 (Bug 4)**: wiring `orchestrator.OnResult` → 投递结果回原用户会话
+- [ ] **审查修正 (Bug 6)**: 初始化后调用 `orchestrator.Start()` 启动周期 ticker goroutine
+- [ ] **审查修正 (Bug 4 延伸)**: `EnqueueMessage` 携带真实 channel/chatID；ProcessFunc 通过 context 获取渠道，避免 "channel cli not found"
+
+### 8.4 模式切换路径（审查修正 Bug 3/7）
+- [ ] `agent.go` `handleConversationModeSwitch` 增加 `ModeCmdSwitchToAuto` / `ModeCmdSwitchToManual` 分支
+- [ ] 切换时双写：`modeStore.SetMode(convID, target)` + `orchestrator.SetMode(target)`
+- [ ] 复用 `HandleModeSwitch` 生成回复文本（消除死代码）
+- [ ] `conversation_mode.go` `detectModeCommand` 精确匹配 `/auto`/`/manual`（不吞掉 `/auto run` 等子命令）
 
 ## Phase 9: 测试
 
@@ -259,6 +277,20 @@ checkDAG 依赖解锁（Orchestrator.PollQueue 调用）:
 - [ ] **S9-1**: Given=ModeAuto, When=`/hermes` → Then=停止队列+切换到Hermes+保留队列
 - [ ] **S9-2**: Given=ModeHermes, When=`/auto mode auto` → Then=暂停Hermes+恢复队列
 - [ ] **S10-1**: Given=ModeManual, When=非命令 → Then=创建ExecutionPlan并派发
+
+### 9.4 审查修正测试（S12 映射）
+
+> **审查修正 (P2-3)**: 测试任务已细化为可验证的双重断言，并标注实际已覆盖情况。
+
+- [x] **S12-1 (Bug 1)**: modeStore.GetMode 存储 "auto"/"manual" → 返回 ModeAuto/ModeManual（mode_store_test.go 已覆盖）
+- [x] **S12-2 (Bug 2)**: 验证 SetAutoMode **同时**调用 modeStore.SetMode 和 orch.SetMode（双写，二者缺一不可）
+- [ ] **S12-3 (Bug 3)**: `/auto`、`/manual` 触发 handleConversationModeSwitch 对应分支
+- [x] **S12-4 (Bug 4)**: ProcessQueue 执行后 history 追加 + OnResult 收到 result/error（auto_orchestrator_test.go 已覆盖）
+- [x] **S12-5 (Bug 5)**: Auto 模式普通消息入队后立即收到 "任务已加入队列（队列深度: %d）" 确认
+- [x] **S12-6 (Bug 6)**: Start() 后 `/auto run` 无需 `/auto step` 自动执行（ticker 周期驱动）
+- [x] **S12-7 (Bug 7)**: HandleModeSwitch 被 handleConversationModeSwitch 调用（无死代码）
+- [x] **S12-8**: mock ProcessFunc，验证 ctx 中 WithTaskContext 的 channel/chatID 与 EnqueueMessage 入参一致；ProcessFunc 内 ChannelFromContext/ChatIDFromContext 取回正确渠道（无 "channel cli not found"）
+- [ ] **端到端回归**: `/auto mode auto` → 发普通消息 → 自动执行 → 结果回传 → `/auto history` 可见
 
 ### 9.3 集成测试
 - [ ] 完整端到端流程：/auto run "简单指令" → Scheduler 派发 → 完成

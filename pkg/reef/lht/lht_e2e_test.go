@@ -131,14 +131,11 @@ func TestE2EFullLifecycleHappyPath(t *testing.T) {
 	}
 	goalID := g.GoalID
 
-	// 1. GROUNDING — initial state already persisted.
+	// 1. NewGoal → PLANNING (P0-4: GROUNDING removed) — initial state persisted.
 	s, _ := store.LoadState(goalID)
-	if s.State != StateGrounding {
-		t.Fatalf("initial state: %s, want GROUNDING", s.State)
+	if s.State != StatePlanning {
+		t.Fatalf("initial state: %s, want PLANNING", s.State)
 	}
-
-	// Answer all 4 grounding questions.
-	answerGrounding(t, e, goalID)
 
 	// 2. Should reach PLANNING → WAIT_APPROVAL.
 	waitState(t, store, goalID, StateWaitApproval, 10*time.Second)
@@ -159,22 +156,14 @@ func TestE2EFullLifecycleHappyPath(t *testing.T) {
 		t.Error("plan has no tasks")
 	}
 
-	// 3. Approve plan → WAIT_APPROVAL → EXECUTING → EVALUATING → REVIEWING → FINAL_APPROVAL.
+	// 3. Approve plan → EXECUTING → COMPLETED (P0-2/P0-3: EVALUATING/REVIEWING/
+	// FINAL_APPROVAL gates removed — in-engine verification passes).
 	err = e.Reply("plan", goalID, "approve", "looks good")
 	if err != nil {
 		t.Fatalf("Reply plan approve: %v", err)
 	}
 
-	waitState(t, store, goalID, StateFinalApproval, 10*time.Second)
-	t.Logf("reached FINAL_APPROVAL")
-
-	// 4. Final approve → COMPLETED.
-	err = e.Reply("final", goalID, "approve", "ship it")
-	if err != nil {
-		t.Fatalf("Reply final approve: %v", err)
-	}
-
-	waitState(t, store, goalID, StateCompleted, 5*time.Second)
+	waitState(t, store, goalID, StateCompleted, 10*time.Second)
 	t.Logf("reached COMPLETED")
 
 	// COMPLETED is terminal.
@@ -188,10 +177,11 @@ func TestE2EFullLifecycleHappyPath(t *testing.T) {
 		t.Errorf("final persisted state = %s, want COMPLETED", s.State)
 	}
 
-	// Verify notifier received expected messages across all phases.
+	// Verify notifier received expected messages across the new phases
+	// (P0-2/P0-3/P0-4: PLANNING → WAIT_APPROVAL → EXECUTING → COMPLETED).
 	msgs := notifier.all()
-	if len(msgs) < 5 {
-		t.Errorf("expected >= 5 notifications, got %d: %v", len(msgs), msgs)
+	if len(msgs) < 4 {
+		t.Errorf("expected >= 4 notifications, got %d: %v", len(msgs), msgs)
 	}
 }
 
@@ -212,7 +202,6 @@ func TestE2EPausedToAborted(t *testing.T) {
 	goalID := g.GoalID
 
 	// Complete grounding to reach WAIT_APPROVAL.
-	answerGrounding(t, e, goalID)
 	waitState(t, store, goalID, StateWaitApproval, 10*time.Second)
 	t.Logf("reached WAIT_APPROVAL")
 
@@ -256,7 +245,6 @@ func TestE2EEscalatedToAborted(t *testing.T) {
 	g, _ := e.NewGoal("escalated abort test", "code", "telegram", "chat-3")
 	goalID := g.GoalID
 
-	answerGrounding(t, e, goalID)
 	waitState(t, store, goalID, StateWaitApproval, 10*time.Second)
 
 	// Escalate during WAIT_APPROVAL.
@@ -300,7 +288,6 @@ func TestE2EPauseResumeCycle(t *testing.T) {
 	g, _ := e.NewGoal("pause resume test", "code", "telegram", "chat-4")
 	goalID := g.GoalID
 
-	answerGrounding(t, e, goalID)
 	waitState(t, store, goalID, StateWaitApproval, 10*time.Second)
 	t.Logf("reached WAIT_APPROVAL")
 
@@ -336,8 +323,7 @@ func TestE2EPauseResumeCycle(t *testing.T) {
 
 	// Approve and complete.
 	e.Reply("plan", goalID, "approve", "ok")
-	waitState(t, store, goalID, StateFinalApproval, 10*time.Second)
-	e.Reply("final", goalID, "approve", "done")
+	waitState(t, store, goalID, StateCompleted, 10*time.Second)
 	waitState(t, store, goalID, StateCompleted, 5*time.Second)
 	t.Logf("COMPLETED after pause/resume")
 }
@@ -358,7 +344,6 @@ func TestE2EInsertTriggersReplan(t *testing.T) {
 	g, _ := e.NewGoal("insert test", "code", "telegram", "chat-5")
 	goalID := g.GoalID
 
-	answerGrounding(t, e, goalID)
 	waitState(t, store, goalID, StateWaitApproval, 10*time.Second)
 	t.Logf("reached WAIT_APPROVAL")
 
@@ -379,11 +364,10 @@ func TestE2EInsertTriggersReplan(t *testing.T) {
 
 	// Approve the plan to let it continue.
 	e.Reply("plan", goalID, "approve", "approved with insert")
-	waitState(t, store, goalID, StateFinalApproval, 10*time.Second)
-	t.Logf("reached FINAL_APPROVAL after insert")
+	waitState(t, store, goalID, StateCompleted, 10*time.Second)
+	t.Logf("reached COMPLETED after insert")
 
 	// Final approve.
-	e.Reply("final", goalID, "approve", "done")
 	waitState(t, store, goalID, StateCompleted, 5*time.Second)
 	t.Logf("COMPLETED with insert")
 }
@@ -404,7 +388,6 @@ func TestE2ECrashRecovery(t *testing.T) {
 	g, _ := e1.NewGoal("crash recovery test", "code", "telegram", "chat-7")
 	goalID := g.GoalID
 
-	answerGrounding(t, e1, goalID)
 	waitState(t, store, goalID, StateWaitApproval, 10*time.Second)
 	t.Logf("phase 1: reached WAIT_APPROVAL")
 
@@ -471,7 +454,8 @@ func TestE2ECrashRecovery(t *testing.T) {
 // ────────────────────────────────────────────────────────────
 
 func TestE2ERepairCountNotResetByReview(t *testing.T) {
-	// REVIEWING→EXECUTING transition should preserve RepairCount.
+	// P0-2 砍门后 REVIEWING 已删除；此处仍验证「打回重试时 RepairCount 不应被重置」
+	// 的数据语义：即使子任务返回 EXECUTING 重试，RepairCount 保持累计。
 	node := &TaskNode{
 		TaskID:      "task-1",
 		RepairCount: 2,
@@ -481,12 +465,12 @@ func TestE2ERepairCountNotResetByReview(t *testing.T) {
 		t.Errorf("RepairCount before: got %d, want 2", node.RepairCount)
 	}
 
-	// Simulate a review rejection that sends task back to EXECUTING.
+	// Simulate a task that is sent back to EXECUTING for another attempt.
 	// The RepairCount should NOT be reset by the transition.
-	node.State = StateExecuting // back to executing after review reject
+	node.State = StateExecuting // back to executing for another attempt
 
 	if node.RepairCount != 2 {
-		t.Errorf("RepairCount after REVIEWING→EXECUTING: got %d, should remain 2", node.RepairCount)
+		t.Errorf("RepairCount after back-to-EXECUTING: got %d, should remain 2", node.RepairCount)
 	}
 
 	// Increment repair for the next attempt.
@@ -595,30 +579,23 @@ func TestE2EFinalRejectExhaustion(t *testing.T) {
 	g, _ := e.NewGoal("final reject exhaust", "code", "telegram", "chat-8")
 	goalID := g.GoalID
 
-	answerGrounding(t, e, goalID)
 	waitState(t, store, goalID, StateWaitApproval, 10*time.Second)
 
+	// P0-3: FINAL_APPROVAL removed — plan approve leads straight to COMPLETED,
+	// and final-gate rejects must NOT escalate the task.
 	e.Reply("plan", goalID, "approve", "")
-	waitState(t, store, goalID, StateFinalApproval, 10*time.Second)
-	t.Logf("reached FINAL_APPROVAL")
+	waitState(t, store, goalID, StateCompleted, 10*time.Second)
+	t.Logf("reached COMPLETED directly (no FINAL_APPROVAL)")
 
-	// Reject → go back to EXECUTING → back to FINAL_APPROVAL.
-	err := e.Reply("final", goalID, "reject", "not good enough")
-	if err != nil {
-		t.Fatalf("Reply final reject: %v", err)
+	// Reject at the (removed) final gate after completion: no effect.
+	_ = e.Reply("final", goalID, "reject", "not good enough")
+	_ = e.Reply("final", goalID, "reject", "still not good")
+
+	// Task must remain COMPLETED, not ESCALATED.
+	s, _ := store.LoadState(goalID)
+	if s.State != StateCompleted {
+		t.Fatalf("final rejects changed state to %s, want COMPLETED", s.State)
 	}
-
-	waitState(t, store, goalID, StateFinalApproval, 10*time.Second)
-	t.Logf("reached FINAL_APPROVAL again after reject")
-
-	// Second reject → MaxFinalRejectRounds=1 → escalate.
-	err = e.Reply("final", goalID, "reject", "still not good")
-	if err != nil {
-		t.Fatalf("Reply final reject #2: %v", err)
-	}
-
-	waitState(t, store, goalID, StateEscalated, 10*time.Second)
-	t.Logf("final reject exhaustion → ESCALATED")
 }
 
 // ────────────────────────────────────────────────────────────
@@ -637,7 +614,6 @@ func TestE2EPlanRejectExhaustion(t *testing.T) {
 	g, _ := e.NewGoal("plan reject exhaust", "code", "telegram", "chat-9")
 	goalID := g.GoalID
 
-	answerGrounding(t, e, goalID)
 	waitState(t, store, goalID, StateWaitApproval, 10*time.Second)
 
 	// First reject → replan → back to WAIT_APPROVAL.
@@ -691,7 +667,6 @@ func TestE2EMultiTaskConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(idx int, goalID string) {
 			defer wg.Done()
-			answerGrounding(t, e, goalID)
 		}(i, g.GoalID)
 	}
 	wg.Wait()
@@ -710,22 +685,12 @@ func TestE2EMultiTaskConcurrency(t *testing.T) {
 		}
 	}
 
-	// All should reach FINAL_APPROVAL.
-	for i, g := range goals {
-		waitState(t, store, g.GoalID, StateFinalApproval, 15*time.Second)
-		t.Logf("task %d (%s) reached FINAL_APPROVAL", i, g.GoalID)
-	}
-
-	// Approve all finals.
-	for i, g := range goals {
-		e.Reply("final", g.GoalID, "approve", fmt.Sprintf("done %d", i))
-	}
-
-	// All should reach COMPLETED.
+	// All should reach COMPLETED (P0-2/P0-3: no EVALUATING/REVIEWING/FINAL_APPROVAL).
 	for i, g := range goals {
 		waitState(t, store, g.GoalID, StateCompleted, 10*time.Second)
 		t.Logf("task %d (%s) COMPLETED", i, g.GoalID)
 	}
+
 
 	// Verify all final states are independent — each is COMPLETED.
 	for i, g := range goals {

@@ -1,8 +1,10 @@
 package lht
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zhazhaku/reef/pkg/reef/role"
@@ -362,5 +364,157 @@ func TestAllThreeRolesSkills(t *testing.T) {
 				t.Errorf("%s: missing skill %q in %v", name, w, rc.Config.Skills)
 			}
 		}
+	}
+}
+
+// ────────────────────────────────────────────────────────────
+// P0-03 — 三角色客户端真实拉起（TDD 新增）
+// ────────────────────────────────────────────────────────────
+
+// TestOSCommandRunner verifies the real os/exec runner executes a command
+// and returns its merged output.
+func TestOSCommandRunner(t *testing.T) {
+	r := NewOSCommandRunner()
+	out, err := r.Run("echo", "hello", "reef")
+	if err != nil {
+		t.Fatalf("Run(echo hello reef): %v", err)
+	}
+	if len(out) == 0 {
+		t.Fatal("expected non-empty output from echo")
+	}
+	if !bytes.Contains(out, []byte("hello")) {
+		t.Errorf("output = %q, want it to contain %q", out, "hello")
+	}
+}
+
+// TestOSCommandRunnerCommandNotFound verifies a missing executable
+// surfaces an error (and does not panic).
+func TestOSCommandRunnerCommandNotFound(t *testing.T) {
+	r := NewOSCommandRunner()
+	_, err := r.Run("reef-no-such-command-xyz-42")
+	if err == nil {
+		t.Error("expected error for unknown executable")
+	}
+}
+
+// TestRoleClientLaunchWithNilRunner verifies the P0-03 fix: Launch must NOT
+// silently no-op when Runner is nil.  It must install the default
+// OSCommandRunner and attempt execution (surfacing an error when the
+// binary is unreachable), instead of returning nil early.
+func TestRoleClientLaunchWithNilRunner(t *testing.T) {
+	dir := tempRolesDir(t)
+	cfg, err := role.Load(filepath.Join(dir, "lht-gen.yaml"))
+	if err != nil {
+		t.Fatalf("role.Load: %v", err)
+	}
+
+	// Empty PATH guarantees the `reef` binary is not resolvable, so any
+	// returned error proves an execution attempt was made (no early return).
+	t.Setenv("PATH", t.TempDir())
+
+	rc := &RoleClient{Name: "lht-gen", Config: cfg, Runner: nil}
+	err = rc.Launch("test-token", "ws://localhost:9999", "/tmp/reef-home")
+
+	if err == nil {
+		t.Error("Launch with nil runner must not silently succeed (no-op bug)")
+	}
+	if rc.Runner == nil {
+		t.Fatal("Launch must install a default OSCommandRunner when Runner is nil")
+	}
+	if _, ok := rc.Runner.(*OSCommandRunner); !ok {
+		t.Errorf("default runner type = %T, want *OSCommandRunner", rc.Runner)
+	}
+}
+
+// TestRoleClientLaunchUsesRunner verifies Launch actually invokes the
+// configured runner with the constructed `reef agent --role ...` command.
+func TestRoleClientLaunchUsesRunner(t *testing.T) {
+	dir := tempRolesDir(t)
+	cfg, err := role.Load(filepath.Join(dir, "lht-gen.yaml"))
+	if err != nil {
+		t.Fatalf("role.Load: %v", err)
+	}
+
+	runner := newMockRunner()
+	rc := &RoleClient{Name: "lht-gen", Config: cfg, Runner: runner}
+	if err := rc.Launch("test-token", "ws://localhost:9999", "/tmp/reef-home"); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected 1 runner call, got %d", len(runner.calls))
+	}
+	call := runner.calls[0]
+	if call.Name != "reef" {
+		t.Errorf("runner called with name %q, want %q", call.Name, "reef")
+	}
+
+	joined := strings.Join(call.Args, " ")
+	for _, want := range []string{
+		"REEF_HOME=/tmp/reef-home",
+		"agent",
+		"--role", "lht-gen",
+		"--skills", "go,github",
+		"--server", "ws://localhost:9999",
+		"--token", "test-token",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("launch args %q missing %q", joined, want)
+		}
+	}
+}
+
+// TestRoleManagerEnsureAndLaunchTripleRoles loads the three real LHT role
+// YAMLs from skills/roles/, ensures all three RoleClients, builds correct
+// command args, and launches each through the injected runner.
+func TestRoleManagerEnsureAndLaunchTripleRoles(t *testing.T) {
+	// go test runs with cwd = package source dir (pkg/reef/lht),
+	// so the repo-root skills/roles dir is three levels up.
+	rolesDir := filepath.Join("..", "..", "..", "skills", "roles")
+	if _, statErr := os.Stat(filepath.Join(rolesDir, "lht-gen.yaml")); statErr != nil {
+		t.Skipf("real roles dir not found at %s: %v", rolesDir, statErr)
+	}
+
+	runner := newMockRunner()
+	rm := NewRoleManagerWithRunner(rolesDir, runner)
+
+	names := []string{"lht-gen", "lht-eval", "lht-rev"}
+	clients := make(map[string]*RoleClient, len(names))
+	for _, name := range names {
+		rc, err := rm.EnsureRole(name)
+		if err != nil {
+			t.Fatalf("EnsureRole(%s): %v", name, err)
+		}
+		if rc == nil || rc.Config == nil {
+			t.Fatalf("EnsureRole(%s) returned nil client/config", name)
+		}
+		clients[name] = rc
+	}
+
+	// BuildCommandArgs must carry the real role name and skills from YAML.
+	wantSkills := map[string]string{
+		"lht-gen":  "go,github,tmux,openspec,gsd",
+		"lht-eval": "go,tmux",
+		"lht-rev":  "go,summarize,web_search",
+	}
+	for name, wantSkillList := range wantSkills {
+		args := rm.BuildCommandArgs(clients[name].Config, "test-token", "ws://localhost:9999", "/tmp/reef-home")
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, "--role "+name) {
+			t.Errorf("%s: BuildCommandArgs missing --role %s (args: %v)", name, name, args)
+		}
+		if !strings.Contains(joined, "--skills "+wantSkillList) {
+			t.Errorf("%s: BuildCommandArgs missing --skills %s (args: %v)", name, wantSkillList, args)
+		}
+	}
+
+	// Launch each real role through the injected mock runner (no real process).
+	for _, name := range names {
+		if err := clients[name].Launch("test-token", "ws://localhost:9999", "/tmp/reef-home"); err != nil {
+			t.Fatalf("Launch(%s): %v", name, err)
+		}
+	}
+	if len(runner.calls) != len(names) {
+		t.Errorf("expected %d runner calls, got %d", len(names), len(runner.calls))
 	}
 }

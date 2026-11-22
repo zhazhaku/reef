@@ -1,17 +1,17 @@
 {
   "test_name": "status_query_c50",
-  "timestamp": "2026-04-27T22:42:46Z",
+  "timestamp": "2026-08-03T17:07:16Z",
   "config": {
     "concurrency": 50,
     "total_tasks": 200,
-    "server_addr": "127.0.0.1:46185"
+    "server_addr": "127.0.0.1:44221"
   },
   "results": {
-    "duration_ms": 13123,
-    "throughput_ops": 15.240417587441897,
-    "latency_p50_ms": 66,
-    "latency_p95_ms": 100,
-    "latency_p99_ms": 107,
+    "duration_ms": 14438,
+    "throughput_ops": 13.852334118298932,
+    "latency_p50_ms": 67,
+    "latency_p95_ms": 114,
+    "latency_p99_ms": 123,
     "error_count": 0,
     "error_rate": 0
   }

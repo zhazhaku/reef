@@ -47,6 +47,11 @@ type SessionMeta struct {
 	UpdatedAt time.Time       `json:"updated_at"`
 	Scope     json.RawMessage `json:"scope,omitempty"`
 	Aliases   []string        `json:"aliases,omitempty"`
+	// Title is the user-facing session title (U2, omitempty for backward
+	// compatibility with existing meta files).
+	Title string `json:"title,omitempty"`
+	// Tags are user-assigned labels for organizing sessions (U2, omitempty).
+	Tags []string `json:"tags,omitempty"`
 }
 
 // JSONLStore implements Store using append-only JSONL files.
@@ -223,6 +228,57 @@ func (s *JSONLStore) UpsertSessionMeta(
 	meta.UpdatedAt = now
 
 	return s.writeMeta(sessionKey, meta)
+}
+
+// UpdateSessionMeta updates the user-facing session metadata (title/tags)
+// while preserving all core fields maintained by the JSONL store. It is a
+// no-op-safe update used by the session management API (U2).
+func (s *JSONLStore) UpdateSessionMeta(_ context.Context, sessionKey, title string, tags []string) error {
+	l := s.sessionLock(sessionKey)
+	l.Lock()
+	defer l.Unlock()
+
+	meta, err := s.readMeta(sessionKey)
+	if err != nil {
+		return err
+	}
+	meta.Title = title
+	if len(tags) == 0 {
+		meta.Tags = nil
+	} else {
+		meta.Tags = append([]string(nil), tags...)
+	}
+	meta.UpdatedAt = time.Now()
+	return s.writeMeta(sessionKey, meta)
+}
+
+// DeleteSession removes a session's JSONL and metadata files. It returns nil
+// if the session does not exist.
+func (s *JSONLStore) DeleteSession(_ context.Context, sessionKey string) error {
+	l := s.sessionLock(sessionKey)
+	l.Lock()
+	defer l.Unlock()
+
+	var firstErr error
+	for _, p := range []string{s.jsonlPath(sessionKey), s.metaPath(sessionKey)} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// MetaExists reports whether a .meta.json file exists for the session.
+// GetSessionMeta returns an empty meta (nil error) when the file is absent,
+// so callers that need to distinguish "exists" vs "never seen" use this.
+func (s *JSONLStore) MetaExists(sessionKey string) bool {
+	l := s.sessionLock(sessionKey)
+	l.Lock()
+	defer l.Unlock()
+	_, err := os.Stat(s.metaPath(sessionKey))
+	return err == nil
 }
 
 // PromoteAliasHistory atomically promotes the first non-empty alias session

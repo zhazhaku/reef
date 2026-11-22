@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/zhazhaku/reef/pkg/bus"
 	"github.com/zhazhaku/reef/pkg/config"
 	"github.com/zhazhaku/reef/pkg/logger"
+	"github.com/zhazhaku/reef/pkg/media"
 	"github.com/zhazhaku/reef/pkg/providers"
 	"github.com/zhazhaku/reef/pkg/reef"
 	"github.com/zhazhaku/reef/pkg/reef/client"
@@ -142,6 +144,16 @@ func runClient(cfg *config.Config, connectorOpts client.ConnectorOptions, debug 
 	// Set Hermes Executor mode
 	al.SetHermesMode(agent.HermesExecutor)
 
+	// Configure media store so load_image / send_file / TTS tools work in
+	// client mode (mirrors the gateway's agentLoop wiring).
+	mediaStore := media.NewFileMediaStoreWithCleanup(media.MediaCleanerConfig{
+		Enabled:  cfg.Tools.MediaCleanup.Enabled,
+		MaxAge:   time.Duration(cfg.Tools.MediaCleanup.MaxAge) * time.Minute,
+		Interval: time.Duration(cfg.Tools.MediaCleanup.Interval) * time.Minute,
+	})
+	mediaStore.Start()
+	al.SetMediaStore(mediaStore)
+
 	// Create connector
 	connector := client.NewConnector(connectorOpts)
 
@@ -153,6 +165,11 @@ func runClient(cfg *config.Config, connectorOpts client.ConnectorOptions, debug 
 			return al.ProcessDirectWithChannel(ctx, instruction, "reef-task", "swarm", "reef-task")
 		},
 	})
+
+	// Report in-flight tasks on every heartbeat so the server keeps their
+	// leases alive. Long tasks (30+ min) would otherwise be reclaimed as if the
+	// worker had died, causing a second agent to redo the same work.
+	connector.SetActiveTasksFunc(runner.ActiveTaskIDs)
 
 	// Connect to server
 	if err := connector.Connect(ctx); err != nil {
@@ -191,11 +208,39 @@ func processMessages(ctx context.Context, cancel context.CancelFunc, connector *
 					TaskID      string `json:"task_id"`
 					Instruction string `json:"instruction"`
 					MaxRetries  int    `json:"max_retries"`
+					// 预算随派发下发；0 = 不限额。
+					BudgetTokens int64 `json:"budget_tokens"`
 				}
 				if err := msg.DecodePayload(&payload); err != nil {
 					continue
 				}
-				runner.StartTask(payload.TaskID, payload.Instruction, payload.MaxRetries)
+				runner.StartTaskBudget(payload.TaskID, payload.Instruction, payload.MaxRetries, payload.BudgetTokens)
+
+			case "task_available":
+				// Pull mode: the server could not place this task by itself (no
+				// matching client, or every capable one is busy) or it was just
+				// reclaimed from a dead worker. Decide for ourselves whether to
+				// take it, then ask.
+				var payload reef.TaskAvailablePayload
+				if err := msg.DecodePayload(&payload); err != nil {
+					continue
+				}
+				if !clientWantsTask(connector, runner, &payload) {
+					continue
+				}
+				claim := reef.TaskClaimPayload{
+					TaskID:    payload.TaskID,
+					ClientID:  connector.ClientID(),
+					Role:      connector.Role(),
+					ClaimedAt: time.Now().UnixMilli(),
+				}
+				if m, err := reef.NewMessage(reef.MsgTaskClaim, payload.TaskID, claim); err == nil {
+					if err := connector.Send(m); err != nil {
+						fmt.Printf("⚠️  claim %s failed: %v\n", payload.TaskID, err)
+					} else {
+						fmt.Printf("🙋 claiming task %s (role=%s)\n", payload.TaskID, connector.Role())
+					}
+				}
 
 			case "cancel":
 				var payload struct {
@@ -257,4 +302,45 @@ func printClientBanner(opts client.ConnectorOptions, modelName string) {
 	fmt.Println("║  Tool Policy:  All tools available                          ║")
 	fmt.Println("╚══════════════════════════════════════════════════════════════╝")
 	fmt.Println()
+}
+
+// clientWantsTask decides whether this client should claim an announced task.
+//
+// The server deliberately does NOT filter announcements by role/skills — it
+// would have to duplicate matchClient, and it cannot see client-local state.
+// So the judgement lives here, and it errs towards "no" on every ambiguity:
+// a missed announcement costs nothing (the push path still runs), while a
+// wrong claim takes work away from a client that could actually do it.
+func clientWantsTask(conn *client.Connector, runner *client.TaskRunner, p *reef.TaskAvailablePayload) bool {
+	if p == nil || p.TaskID == "" {
+		return false
+	}
+	// Already done with it? Never re-run something we are actively executing.
+	for _, id := range runner.ActiveTaskIDs() {
+		if id == p.TaskID {
+			return false
+		}
+	}
+	// Capacity check: stay under our advertised concurrency.
+	if cap := conn.Capacity(); cap > 0 && len(runner.ActiveTaskIDs()) >= cap {
+		return false
+	}
+	// Role must match when the task demands one. An empty requirement matches
+	// anything.
+	if p.RequiredRole != "" && p.RequiredRole != conn.Role() {
+		return false
+	}
+	// Every required skill must be advertised by this client.
+	if len(p.RequiredSkills) > 0 {
+		have := make(map[string]struct{}, len(conn.Skills()))
+		for _, s := range conn.Skills() {
+			have[s] = struct{}{}
+		}
+		for _, need := range p.RequiredSkills {
+			if _, ok := have[need]; !ok {
+				return false
+			}
+		}
+	}
+	return true
 }

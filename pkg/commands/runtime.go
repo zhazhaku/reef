@@ -70,10 +70,10 @@ type Runtime struct {
 	// AutoLoop Orchestrator callbacks — wired by AgentLoop when
 	// AutoLoopOrchestrator is present. All are nil when the
 	// feature is not compiled in or not initialized.
-	GetAutoStatus      func() interface{}         // returns OrchestratorStatus
-	SetAutoMode        func(mode string) (string, error) // returns old mode
-	SetAutoLoopCount   func(count int)             // 0 = infinite
-	EnqueueAutoMessage func(instruction string)
+	GetAutoStatus      func() interface{}                          // returns OrchestratorStatus
+	SetAutoMode        func(channel, chatID, mode string) (string, error) // returns old mode
+	SetAutoLoopCount   func(count int)                              // 0 = infinite
+	EnqueueAutoMessage func(channel, chatID, instruction string)
 	RunAutoStep        func()
 	StopAuto           func()
 	GetAutoQueue       func() []string

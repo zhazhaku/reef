@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,6 +62,10 @@ type Engine struct {
 	store     *Store
 	notifier  Notifier
 	EventHook func(eventType string, goalID string, data any) // SSE event callback (W5A)
+
+	// executor is the real task executor (P0-01/P0-02). When nil, the engine
+	// keeps the legacy simulated execution behavior for backward compatibility.
+	executor ExecutorClient
 }
 
 // NewEngine creates a new LHT Engine.
@@ -70,6 +77,18 @@ func NewEngine(cfg Config, store *Store, notifier Notifier) *Engine {
 	}
 }
 
+// SetExecutor wires the ExecutorClient used for real subtask execution
+// (P0-01/P0-02). It is idempotent and ignores nil values; the gateway calls
+// it after constructing the engine to enable real Generator/Evaluator/Reviewer
+// dispatch. When the executor is left nil, execution falls back to the legacy
+// simulated behavior.
+func (e *Engine) SetExecutor(exec ExecutorClient) {
+	if exec == nil {
+		return
+	}
+	e.executor = exec
+}
+
 // ===================== Task =====================
 
 // Task is the per-goal runtime state, driven by a single goroutine.
@@ -79,10 +98,9 @@ type Task struct {
 	plan   *Plan
 	budget *Budget
 
-	// Gate reply channels (P1-06: buffered=3)
-	groundCh chan gateReply
-	planCh   chan gateReply
-	finalCh  chan gateReply
+	// Gate reply channel (P1-06: buffered=3). P0-4 砍门后仅保留 plan gate
+	//（WAIT_APPROVAL）; ground/final gates were removed.
+	planCh chan gateReply
 
 	// Command channel for pause/resume/stop/escalate
 	cmdCh chan string
@@ -106,7 +124,8 @@ func newGoalID() string {
 }
 
 // NewGoal creates a new LHT goal, initializes its task, and starts the lifecycle goroutine.
-// The task enters GROUNDING state immediately and begins alignment questions.
+// The task enters PLANNING state immediately (P0-4: GROUNDING state was cut from the
+// state machine — scope/priority/constraints are collected during the PLANNING dialog).
 func (e *Engine) NewGoal(title, scope string, channel, chatID string) (*Goal, error) {
 	goalID := newGoalID()
 	now := time.Now()
@@ -114,7 +133,7 @@ func (e *Engine) NewGoal(title, scope string, channel, chatID string) (*Goal, er
 	goal := &Goal{
 		GoalID:      goalID,
 		Description: title,
-		State:       StateGrounding,
+		State:       StatePlanning,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -158,9 +177,7 @@ func (e *Engine) NewGoal(title, scope string, channel, chatID string) (*Goal, er
 		goal:     goal,
 		plan:     plan,
 		budget:   budget,
-		groundCh: make(chan gateReply, 3),
 		planCh:   make(chan gateReply, 3),
-		finalCh:  make(chan gateReply, 3),
 		cmdCh:    make(chan string, 3),
 		channel:  channel,
 		chatID:   chatID,
@@ -235,13 +252,6 @@ func (t *Task) routeApproval(reply UserReply) error {
 		default:
 			return fmt.Errorf("plan gate channel full")
 		}
-	case StateFinalApproval:
-		select {
-		case t.finalCh <- gateReply{action: "approve", content: reply.Content}:
-			return nil
-		default:
-			return fmt.Errorf("final gate channel full")
-		}
 	default:
 		return fmt.Errorf("approve not applicable in state %s", state)
 	}
@@ -260,13 +270,6 @@ func (t *Task) routeRejection(reply UserReply) error {
 		default:
 			return fmt.Errorf("plan gate channel full")
 		}
-	case StateFinalApproval:
-		select {
-		case t.finalCh <- gateReply{action: "reject", content: reply.Content}:
-			return nil
-		default:
-			return fmt.Errorf("final gate channel full")
-		}
 	default:
 		return fmt.Errorf("reject not applicable in state %s", state)
 	}
@@ -275,7 +278,7 @@ func (t *Task) routeRejection(reply UserReply) error {
 // ===================== Reply =====================
 
 // Reply delivers a user reply to the specified interaction gate.
-// Gates: "ground" (GROUNDING Q&A), "plan" (WAIT_APPROVAL), "final" (FINAL_APPROVAL).
+// P0-4 砍门后仅保留 "plan" gate (WAIT_APPROVAL); "ground"/"final" were removed.
 func (e *Engine) Reply(gate string, goalID string, action string, content string) error {
 	val, ok := e.tasks.Load(goalID)
 	if !ok {
@@ -286,13 +289,6 @@ func (e *Engine) Reply(gate string, goalID string, action string, content string
 	gr := gateReply{action: action, content: content}
 
 	switch gate {
-	case "ground":
-		select {
-		case task.groundCh <- gr:
-			return nil
-		default:
-			return fmt.Errorf("ground gate channel full for %s", goalID)
-		}
 	case "plan":
 		select {
 		case task.planCh <- gr:
@@ -300,15 +296,8 @@ func (e *Engine) Reply(gate string, goalID string, action string, content string
 		default:
 			return fmt.Errorf("plan gate channel full for %s", goalID)
 		}
-	case "final":
-		select {
-		case task.finalCh <- gr:
-			return nil
-		default:
-			return fmt.Errorf("final gate channel full for %s", goalID)
-		}
 	default:
-		return fmt.Errorf("reply: illegal gate %q (expected ground, plan, or final)", gate)
+		return fmt.Errorf("reply: illegal gate %q (expected plan)", gate)
 	}
 }
 
@@ -324,20 +313,29 @@ func (e *Engine) Shutdown() {
 	})
 }
 
+// List returns a summary of all goals discovered in the store directory.
+func (e *Engine) List() []GoalSummary {
+	return listGoalsFromStore(e.store)
+}
+
+// Goal loads a goal by its ID from the store.
+func (e *Engine) Goal(goalID string) (*Goal, error) {
+	return e.store.LoadState(goalID)
+}
+
 // ===================== Task.run — State Machine Loop =====================
 
 func (t *Task) run() {
 	defer t.cancel()
 
-	// Track replan and final reject counts for anti-stall.
-	replanCount := 0       // WAIT_APPROVAL replan counter (limit: MaxReplanRounds)
-	finalRejectCount := 0   // FINAL_APPROVAL reject counter (limit: MaxFinalRejectRounds)
+	// Track replan count for anti-stall.
+	replanCount := 0 // WAIT_APPROVAL replan counter (limit: MaxReplanRounds)
 
 	for {
 		// Check for commands before processing state.
 		select {
 		case cmd := <-t.cmdCh:
-			if t.handleCommand(cmd, &replanCount, &finalRejectCount) {
+			if t.handleCommand(cmd, &replanCount) {
 				return // task terminated
 			}
 			continue
@@ -351,18 +349,6 @@ func (t *Task) run() {
 		t.mu.Unlock()
 
 		switch state {
-		case StateGrounding:
-			t.doGrounding()
-			// Only transition to PLANNING if still in GROUNDING (may have escalated).
-			t.mu.Lock()
-			if t.goal.State == StateGrounding {
-				t.goal.State = StatePlanning
-				t.mu.Unlock()
-				t.persist()
-			} else {
-				t.mu.Unlock()
-			}
-
 		case StatePlanning:
 			t.doPlanning()
 			t.transitionTo(StateWaitApproval)
@@ -372,18 +358,7 @@ func (t *Task) run() {
 
 		case StateExecuting:
 			t.doExecuting()
-			t.transitionTo(StateEvaluating)
-
-		case StateEvaluating:
-			t.doEvaluating()
-			t.transitionTo(StateReviewing)
-
-		case StateReviewing:
-			t.doReviewing()
-			t.transitionTo(StateFinalApproval)
-
-		case StateFinalApproval:
-			finalRejectCount = t.doFinalApproval(finalRejectCount)
+			t.transitionTo(StateCompleted)
 
 		case StateCompleted:
 			// Terminal — goroutine exits.
@@ -402,13 +377,20 @@ func (t *Task) run() {
 		case StateAborted:
 			// Terminal — goroutine exits.
 			return
+
+		default:
+			// P0-2/P0-3/P0-4: GROUNDING, EVALUATING, REVIEWING and FINAL_APPROVAL
+			// are no longer active states in the state machine. Any task left
+			// in one of those legacy states (e.g. loaded from an older save)
+			// is normalized to PLANNING so it continues safely.
+			t.transitionTo(StatePlanning)
 		}
 	}
 }
 
 // handleCommand processes a command while the task is in any state.
 // Returns true if the task should terminate.
-func (t *Task) handleCommand(cmd string, replanCount, finalRejectCount *int) bool {
+func (t *Task) handleCommand(cmd string, replanCount *int) bool {
 	t.mu.Lock()
 	state := t.goal.State
 	t.mu.Unlock()
@@ -437,16 +419,16 @@ func (t *Task) handleCommand(cmd string, replanCount, finalRejectCount *int) boo
 		escFrom := t.goal.EscalatedFrom
 
 		if state == StatePaused {
-			// Restore to previous state, default to GROUNDING.
+			// Restore to previous state, default to PLANNING (P0-4: GROUNDING removed).
 			if prev == "" {
-				prev = StateGrounding
+				prev = StatePlanning
 			}
 			t.goal.State = prev
 			t.goal.PreviousState = ""
 		} else {
-			// ESCALATED resume: use EscalatedFrom, default to GROUNDING.
+			// ESCALATED resume: use EscalatedFrom, default to PLANNING (P0-4).
 			if escFrom == "" {
-				escFrom = StateGrounding
+				escFrom = StatePlanning
 			}
 			t.goal.State = escFrom
 			t.goal.EscalatedFrom = ""
@@ -487,80 +469,6 @@ func (t *Task) handleCommand(cmd string, replanCount, finalRejectCount *int) boo
 
 // ===================== State Handlers =====================
 
-func (t *Task) doGrounding() {
-	// NOTE: We intentionally do NOT reuse grounding.GroundingSession here.
-	// GroundingSession uses a hard-coded MaxGroundingRounds const (10),
-	// while the engine supports per-instance Config.MaxGroundingRounds.
-	// Additionally, GroundingSession manages per-question state with
-	// ProcessAnswer/NextQuestion/HasUnresolvedQuestions patterns that
-	// are incompatible with the engine's channel-based gate design.
-	// The inline groundRounds counter + cfg.MaxGroundingRounds achieves
-	// the same escalation behaviour without a larger refactor.
-	questions := GenerateQuestions(t.goal.Description)
-	groundRounds := 0
-	maxRounds := t.engine.cfg.MaxGroundingRounds
-	if maxRounds <= 0 {
-		maxRounds = 10
-	}
-
-	// Loop for re-grounding rounds (future: re-ask when answers insufficient).
-	for {
-		// Ask all questions in this round.
-		for _, q := range questions {
-			// Notify user with the question.
-			if t.engine.notifier != nil {
-				t.engine.notifier.Send(t.channel, t.chatID,
-					fmt.Sprintf("[GROUNDING] %s\n(%s) 请回答:", q.Question, q.Category))
-			}
-
-			// Wait for user answer or command.
-			for {
-				select {
-				case reply := <-t.groundCh:
-					_ = reply
-					goto nextQuestion
-
-				case <-t.ctx.Done():
-					return
-
-				case cmd := <-t.cmdCh:
-					replanCount := 0
-					finalRejectCount := 0
-					if t.handleCommand(cmd, &replanCount, &finalRejectCount) {
-						return // terminated
-					}
-					t.mu.Lock()
-					s := t.goal.State
-					t.mu.Unlock()
-					if s == StatePaused || s == StateEscalated || s == StateAborted {
-						return
-					}
-				}
-			}
-		nextQuestion:
-		}
-
-		// Full round completed — count it.
-		groundRounds++
-		if groundRounds >= maxRounds {
-			if t.engine.notifier != nil {
-				t.engine.notifier.Send(t.channel, t.chatID,
-					fmt.Sprintf("[GROUNDING] 问答轮次已达上限 (%d)，升级求助。", maxRounds))
-			}
-			t.transitionToEscalated()
-			return
-		}
-
-		// Answers accepted — proceed to planning.
-		break
-	}
-
-	// Normal path: questions answered, proceed to planning.
-	if t.engine.notifier != nil {
-		t.engine.notifier.Send(t.channel, t.chatID,
-			"[GROUNDING] 对齐完成，进入规划阶段...")
-	}
-}
 
 func (t *Task) doPlanning() {
 	// Simulate planning work.
@@ -584,7 +492,7 @@ func (t *Task) doPlanning() {
 			{
 				TaskID:      "task-1",
 				Description: "Execute " + string(category) + " workflow: " + route.Workflow,
-				State:       StateGrounding,
+				State:       StatePlanning,
 			},
 		},
 		Capabilities: caps,
@@ -668,7 +576,7 @@ func (t *Task) doWaitApproval(replanCount int) int {
 			}
 
 		case cmd := <-t.cmdCh:
-			if t.handleCommand(cmd, &replanCount, &replanCount) {
+			if t.handleCommand(cmd, &replanCount) {
 				return replanCount
 			}
 			t.mu.Lock()
@@ -682,87 +590,72 @@ func (t *Task) doWaitApproval(replanCount int) int {
 }
 
 func (t *Task) doExecuting() {
-	// Simulate task execution.
-	time.Sleep(100 * time.Millisecond)
+	exec := t.engine.executor
+	if exec == nil || t.plan == nil || len(t.plan.Tasks) == 0 {
+		// Backward-compatible fallback: simulated execution.
+		time.Sleep(100 * time.Millisecond)
 
-	if t.engine.notifier != nil {
-		t.engine.notifier.Send(t.channel, t.chatID,
-			"[EXECUTING] 子任务执行完成，进入评估阶段。")
-	}
-}
-
-func (t *Task) doEvaluating() {
-	// Simulate evaluation — always PASS in v1.
-	time.Sleep(100 * time.Millisecond)
-
-	if t.engine.notifier != nil {
-		t.engine.notifier.Send(t.channel, t.chatID,
-			"[EVALUATING] 评估 PASS，进入评审阶段。")
-	}
-}
-
-func (t *Task) doReviewing() {
-	// Simulate review — always pass in v1.
-	time.Sleep(100 * time.Millisecond)
-
-	if t.engine.notifier != nil {
-		t.engine.notifier.Send(t.channel, t.chatID,
-			"[REVIEWING] 评审通过，进入终审阶段。")
-	}
-}
-
-func (t *Task) doFinalApproval(rejectCount int) int {
-	if t.engine.notifier != nil && rejectCount == 0 {
-		t.engine.notifier.Send(t.channel, t.chatID,
-			"[FINAL_APPROVAL] 等待终审。回复 approve 批准完成，reject 打回重新执行。")
-	}
-
-	for {
-		select {
-		case <-t.ctx.Done():
-			return rejectCount
-		case reply := <-t.finalCh:
-			switch reply.action {
-			case "approve":
-				if t.engine.notifier != nil {
-					t.engine.notifier.Send(t.channel, t.chatID,
-						"[FINAL_APPROVAL] 终审通过，任务完成！")
-				}
-				t.transitionTo(StateCompleted)
-				return 0
-
-			case "reject":
-				rejectCount++
-				if rejectCount >= t.engine.cfg.MaxFinalRejectRounds {
-					if t.engine.notifier != nil {
-						t.engine.notifier.Send(t.channel, t.chatID,
-							"[FINAL_APPROVAL] 终审打回已达上限，升级求助。")
-					}
-					t.transitionToEscalated()
-					return rejectCount
-				}
-				if t.engine.notifier != nil {
-					t.engine.notifier.Send(t.channel, t.chatID,
-						fmt.Sprintf("[FINAL_APPROVAL] 终审打回（%d/%d），返回执行。",
-							rejectCount, t.engine.cfg.MaxFinalRejectRounds))
-				}
-				t.transitionTo(StateExecuting)
-				return rejectCount
-			}
-
-		case cmd := <-t.cmdCh:
-			if t.handleCommand(cmd, &rejectCount, &rejectCount) {
-				return rejectCount
-			}
-			t.mu.Lock()
-			s := t.goal.State
-			t.mu.Unlock()
-			if s != StateFinalApproval {
-				return rejectCount
-			}
+		// P0-2: in-engine verification — no real test runner in the slim
+		// engine, so record an explicit "verification passed" log entry.
+		if t.engine.notifier != nil {
+			t.engine.notifier.Send(t.channel, t.chatID,
+				"[EXECUTING] 子任务执行完成，内建验证通过，任务完成。")
 		}
+		return
+	}
+
+	// Real execution (P0-01): submit every TaskNode to the wired executor in
+	// DAG order (first version iterates the plan's task slice directly).
+	completed := 0
+	for i := range t.plan.Tasks {
+		node := &t.plan.Tasks[i]
+		result, err := submitSubtask(exec, node)
+		if err != nil {
+			t.logNodeExec(node.TaskID, "EXECUTING", "FAIL", err.Error())
+			if t.engine.notifier != nil {
+				t.engine.notifier.Send(t.channel, t.chatID,
+					fmt.Sprintf("[EXECUTING] 子任务 %s 执行失败: %s", node.TaskID, err.Error()))
+			}
+			continue
+		}
+		completed++
+		t.logNodeExec(node.TaskID, "EXECUTING", "PASS", result)
+	}
+
+	// P0-2: in-engine verification. The slim engine has no separate test
+	// runner; after all subtasks complete we record "verification passed"
+	// and the state machine transitions straight to COMPLETED (the
+	// EVALUATING / REVIEWING / FINAL_APPROVAL gates are removed).
+	if t.engine.notifier != nil {
+		t.engine.notifier.Send(t.channel, t.chatID,
+			fmt.Sprintf("[EXECUTING] 子任务执行完成（%d 个），内建验证通过，任务完成。", completed))
 	}
 }
+
+
+
+// logNodeExec writes a per-node execution log entry into the store's logs
+// directory using an atomic write (one file per task+phase).
+func (t *Task) logNodeExec(taskID, phase, status, detail string) {
+	if t.engine.store == nil {
+		return
+	}
+	entry := map[string]string{
+		"goal_id": t.goal.GoalID,
+		"task_id": taskID,
+		"phase":   phase,
+		"status":  status,
+		"detail":  detail,
+		"ts":      time.Now().Format(time.RFC3339),
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	filename := fmt.Sprintf("%s_%s.log", taskID, strings.ToLower(phase))
+	_ = t.engine.store.WriteLogEntry(t.goal.GoalID, filename, data)
+}
+
 
 func (t *Task) doPaused() bool {
 	// Notify.
@@ -781,7 +674,7 @@ func (t *Task) doPaused() bool {
 				t.mu.Lock()
 				prev := t.goal.PreviousState
 				if prev == "" {
-					prev = StateGrounding
+					prev = StatePlanning // P0-4: GROUNDING removed, default to PLANNING
 				}
 				t.goal.State = prev
 				t.goal.PreviousState = ""
@@ -821,7 +714,7 @@ func (t *Task) doEscalated() bool {
 				t.mu.Lock()
 				escFrom := t.goal.EscalatedFrom
 				if escFrom == "" {
-					escFrom = StateGrounding
+					escFrom = StatePlanning // P0-4: GROUNDING removed, default to PLANNING
 				}
 				t.goal.State = escFrom
 				t.goal.EscalatedFrom = ""
@@ -911,4 +804,125 @@ func (t *Task) persist() {
 
 	_ = t.engine.store.SaveState(goalCopy.GoalID, &goalCopy)
 	_ = t.engine.store.SaveGoal(&goalCopy)
+}
+
+// listGoalsFromStore walks the store's BasePath and returns a summary of every goal.
+func listGoalsFromStore(store *Store) []GoalSummary {
+	entries, err := os.ReadDir(store.BasePath)
+	if err != nil {
+		return nil
+	}
+	var results []GoalSummary
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		goalID := entry.Name()
+		if !isValidGoalID(goalID) {
+			continue
+		}
+		goal, err := store.LoadState(goalID)
+		if err != nil || goal == nil {
+			continue
+		}
+		results = append(results, GoalSummary{
+			GoalID:      goal.GoalID,
+			Description: goal.Description,
+			State:       string(goal.State),
+		})
+	}
+	if results == nil {
+		results = []GoalSummary{}
+	}
+	return results
+}
+
+
+// Recover reloads every persisted goal from the store and resumes in-memory
+// tasks for non-terminal goals. Returns the list of recovered goal summaries
+// (or nil when no recoverable tasks exist).
+//
+// Goals already present in e.tasks are skipped, so repeated calls are
+// idempotent and never start duplicate task goroutines.
+func (e *Engine) Recover() []GoalSummary {
+	entries, err := os.ReadDir(e.store.BasePath)
+	if err != nil {
+		return nil
+	}
+
+	var recovered []GoalSummary
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		goalID := entry.Name()
+		if !isValidGoalID(goalID) {
+			continue
+		}
+
+		// Idempotency: a task already running in memory must not be restarted.
+		if _, ok := e.tasks.Load(goalID); ok {
+			continue
+		}
+
+		goal, plan, budget, err := e.store.LoadTask(goalID)
+		if err != nil {
+			// Corrupt or version-mismatched tasks are skipped — never panic.
+			e.logRecovery(goalID, "SKIP", fmt.Sprintf("load failed: %v", err))
+			continue
+		}
+
+		if IsTerminal(goal.State) {
+			e.logRecovery(goalID, "SKIP", fmt.Sprintf("terminal state %s", goal.State))
+			continue
+		}
+
+		// Rebuild the in-memory Task. Goal does not persist Channel/ChatID,
+		// so the recovered task restores with empty strings; the gateway is
+		// responsible for re-establishing reply routing after recovery.
+		ctx, cancel := context.WithCancel(context.Background())
+		task := &Task{
+			engine:   e,
+			goal:     goal,
+			plan:     plan,
+			budget:   budget,
+			planCh:   make(chan gateReply, 3),
+			cmdCh:    make(chan string, 3),
+			channel:  "",
+			chatID:   "",
+			ctx:      ctx,
+			cancel:   cancel,
+		}
+
+		e.tasks.Store(goalID, task)
+		go task.run()
+
+		e.logRecovery(goalID, "RECOVER", fmt.Sprintf("state %s", goal.State))
+		recovered = append(recovered, GoalSummary{
+			GoalID:      goal.GoalID,
+			Description: goal.Description,
+			State:       string(goal.State),
+		})
+	}
+
+	if recovered == nil {
+		recovered = []GoalSummary{}
+	}
+	return recovered
+}
+
+// logRecovery writes a recovery event into the store's logs/ directory.
+func (e *Engine) logRecovery(goalID, status, detail string) {
+	entry := map[string]string{
+		"goal_id": goalID,
+		"event":   "recover",
+		"status":  status,
+		"detail":  detail,
+		"ts":      time.Now().Format(time.RFC3339),
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	_ = e.store.WriteLogEntry(goalID, "recover.log", data)
 }

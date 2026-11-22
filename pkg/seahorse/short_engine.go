@@ -254,9 +254,9 @@ func (e *Engine) Ingest(ctx context.Context, sessionKey string, messages []Messa
 		var added *Message
 		var err error
 		if len(msg.Parts) > 0 {
-			added, err = e.store.AddMessageWithParts(ctx, conv.ConversationID, msg.Role, msg.Parts, msg.ReasoningContent, msg.ReasoningContentPresent, msg.TokenCount)
+			added, err = e.store.AddMessageWithParts(ctx, conv.ConversationID, msg.Role, msg.Parts, msg.ReasoningContent, msg.ReasoningContentPresent, msg.TokenCount, SenderInfo{Sender: msg.Sender, SenderType: msg.SenderType})
 		} else {
-			added, err = e.store.AddMessage(ctx, conv.ConversationID, msg.Role, msg.Content, msg.ReasoningContent, msg.ReasoningContentPresent, msg.TokenCount)
+			added, err = e.store.AddMessage(ctx, conv.ConversationID, msg.Role, msg.Content, msg.ReasoningContent, msg.ReasoningContentPresent, msg.TokenCount, SenderInfo{Sender: msg.Sender, SenderType: msg.SenderType})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("add message: %w", err)
@@ -297,6 +297,12 @@ func (e *Engine) Close() error {
 // GetRetrieval returns the retrieval engine for tool implementations.
 func (e *Engine) GetRetrieval() *RetrievalEngine {
 	return e.retrieval
+}
+
+// Store exposes the underlying store for direct access (session status,
+// conversation cleanup, etc.).
+func (e *Engine) Store() *Store {
+	return e.store
 }
 
 // Assemble builds budget-constrained context for a session.

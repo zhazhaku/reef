@@ -36,6 +36,12 @@ import (
 // on this error, so we do it ourselves.
 const errCodeTenantTokenInvalid = 99991663
 
+// reefTurnIDKey is the Context.Raw key carrying the originating turn id from
+// the upstream agent (see pkg/agent metadataKeyTurnID). Scheme B' uses it as
+// the cross-turn boundary for progressive thinking cards: each card is bound
+// to the turn that created it, so a new turn never patches into an old card.
+const reefTurnIDKey = "reef_turn_id"
+
 type FeishuChannel struct {
 	*channels.BaseChannel
 	bc         *config.Channel
@@ -54,10 +60,41 @@ type FeishuChannel struct {
 	deleteMessageFn func(context.Context, string, string) error
 
 	thinkingCards sync.Map // chatID -> *thinkingCardState
+	finalCards    sync.Map // chatID -> *thinkingCardState (Phase 3: final card state kept for toggle)
+
+	// patchCardFn allows tests to intercept card patching; nil uses c.patchCard.
+	patchCardFn func(context.Context, string, string) error
+	// createCardFn allows tests to intercept thinking-card creation; nil uses
+	// the real Message.Create API (matching the patchCardFn injection style).
+	createCardFn func(context.Context, string, string) (string, error)
+	// sendCardFn allows tests to intercept card message sending (the final
+	// reply path); nil uses c.sendCard.
+	sendCardFn func(context.Context, string, string) (string, error)
 }
 
 type thinkingCardState struct {
 	messageID string
+	// turnID binds this card to the turn that created it (reef_turn_id from
+	// the upstream outbound context). Empty when the creating message carried
+	// no turn id (legacy path / no turn context). Scheme B' uses it as the
+	// cross-turn leakage boundary: increments from a different turn create a
+	// fresh card instead of patching this one.
+	turnID string
+	// accumulatedReasoning holds the FULLY accumulated chain of thought. Each
+	// thinking_card increment is appended here so the deep thinking card can be
+	// rebuilt with the complete reasoning (the agent only sends increments).
+	accumulatedReasoning string
+	// steps holds the tool execution steps merged into the deep thinking card
+	// (Phase 2, only populated when merge_tool_steps is enabled).
+	steps []ToolStepCard
+	// expanded is the current thought-panel expanded state (Phase 3).
+	// Thinking cards start expanded=true; final cards start collapsed=false.
+	expanded bool
+	// final marks a final card (Phase 3): the answer has already been merged
+	// into the card, so a toggle rebuilds a deep final card.
+	final bool
+	// answer holds the final answer content for final cards (Phase 3).
+	answer string
 }
 
 type cachedMessage struct {
@@ -171,6 +208,33 @@ func (c *FeishuChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]st
 	}
 
 	isToolFeedback := outboundMessageIsToolFeedback(msg)
+
+	// Phase 2: merge tool feedback steps into the deep thinking card when the
+	// merge_tool_steps switch is on and an active thinking card exists. Each
+	// tool start appends a "running" step and patches the thinking card with
+	// the execution area. Falls through to the legacy animator path when the
+	// feature is off, no thinking card exists, or the patch fails.
+	if isToolFeedback && c.config.MergeToolSteps && c.config.DeepThinkingCard {
+		if state, ok := c.thinkingCards.Load(msg.ChatID); ok {
+			ts := state.(*thinkingCardState)
+			step := parseToolFeedbackStep(msg.Content)
+			ts.steps = append(ts.steps, step)
+			cardContent, err := buildDeepThinkingCardWithSteps(ts.accumulatedReasoning, ts.steps, true)
+			if err == nil {
+				patchErr := c.patchCard(ctx, ts.messageID, cardContent)
+				if patchErr == nil {
+					return []string{ts.messageID}, nil
+				}
+				// Patch failed — roll back the appended step and fall through
+				// to the legacy ToolFeedbackAnimator path.
+				ts.steps = ts.steps[:len(ts.steps)-1]
+				logger.DebugCF("feishu", "Merge tool step patch failed, falling back", map[string]any{
+					"chat_id": msg.ChatID, "error": patchErr.Error(),
+				})
+			}
+		}
+	}
+
 	if isToolFeedback {
 		if msgID, handled, err := c.progress.Update(ctx, msg.ChatID, msg.Content); handled {
 			if err != nil {
@@ -184,6 +248,28 @@ func (c *FeishuChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]st
 			}
 		}
 	} else {
+		// Phase 2: a non-tool-feedback message signals the previous tool
+		// finished. When merging is on, mark the last running step as completed
+		// (with a result summary) and update the thinking card, then continue
+		// the normal flow (the message itself is still delivered; if it is the
+		// final answer the L207 branch finalizes the card afterwards).
+		if c.config.MergeToolSteps && c.config.DeepThinkingCard {
+			if state, ok := c.thinkingCards.Load(msg.ChatID); ok {
+				ts := state.(*thinkingCardState)
+				if hasRunningStep(ts.steps) {
+					markLastRunningStepCompleted(&ts.steps, msg.Content)
+					cardContent, err := buildDeepThinkingCardWithSteps(ts.accumulatedReasoning, ts.steps, true)
+					if err == nil {
+						if patchErr := c.patchCard(ctx, ts.messageID, cardContent); patchErr != nil {
+							// Ignore patch failure; keep going with normal flow.
+							logger.DebugCF("feishu", "Merge tool step complete patch failed", map[string]any{
+								"chat_id": msg.ChatID, "error": patchErr.Error(),
+							})
+						}
+					}
+				}
+			}
+		}
 		if msgIDs, handled := c.FinalizeToolFeedbackMessage(ctx, msg); handled {
 			return msgIDs, nil
 		}
@@ -198,35 +284,35 @@ func (c *FeishuChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]st
 	var cardContent string
 	var err error
 
-	// If we have a thought AND a progressive thinking card exists,
-	// finalize the thinking card with the answer + thought summary.
+	// Scheme B' (time-line flow): the thinking card is NEVER replaced or
+	// deleted. When a final answer with a thought arrives while a thinking
+	// card exists, the card is patched once into its completed state —
+	// collapsed, ✅-marked, preserving the full accumulated reasoning — and the
+	// reply is then sent as a NEW message appended AFTER the card
+	// (对话 → 思考卡 → 回复). Without a thinking card the reply is sent
+	// normally (unchanged).
 	if msg.Thought != "" && !isToolFeedback {
-		if state, ok := c.thinkingCards.LoadAndDelete(msg.ChatID); ok {
-			thinkingMsgID := state.(*thinkingCardState).messageID
-			// Build final card replacing the thinking card
-			finalContent, finalErr := buildFinalCard(sendContent, msg.Thought)
-			if finalErr == nil {
-				patchErr := c.patchCard(ctx, thinkingMsgID, finalContent)
-				if patchErr == nil {
-					logger.DebugCF("feishu", "Finalized thinking card with answer",
-						map[string]any{"message_id": thinkingMsgID, "chat_id": msg.ChatID})
-					return []string{thinkingMsgID}, nil
+		if state, ok := c.thinkingCards.Load(msg.ChatID); ok {
+			ts := state.(*thinkingCardState)
+			if completed, cerr := c.buildCompletedThinkingCard(msg.ChatID, ts); cerr == nil {
+				patchFn := c.patchCard
+				if c.patchCardFn != nil {
+					patchFn = c.patchCardFn
 				}
-				// Patch failed — delete the stale thinking card and fall through
-				// to buildDivExtraCard which sends a new card with answer+thought.
-				logger.DebugCF("feishu", "Patch thinking card failed, falling back", map[string]any{
-					"error": patchErr.Error(),
-				})
-				c.deleteMessageAPI(ctx, msg.ChatID, thinkingMsgID)
-			} else {
-				// buildFinalCard failed — delete the stale thinking card
-				logger.DebugCF("feishu", "buildFinalCard failed", map[string]any{
-					"error": finalErr.Error(),
-				})
-				c.deleteMessageAPI(ctx, msg.ChatID, thinkingMsgID)
+				if perr := patchFn(ctx, ts.messageID, completed); perr != nil {
+					// Never delete the card; the reply still goes out as a new
+					// message through the normal path below.
+					logger.DebugCF("feishu", "Failed to mark thinking card complete", map[string]any{
+						"message_id": ts.messageID, "chat_id": msg.ChatID, "error": perr.Error(),
+					})
+				} else {
+					logger.DebugCF("feishu", "Thinking card marked complete (preserved)", map[string]any{
+						"message_id": ts.messageID, "chat_id": msg.ChatID,
+					})
+				}
 			}
 		}
-		// No thinking card or finalize failed — use div+extra card as before
+		// The reply itself always goes out as a new message after the card.
 		cardContent, err = buildDivExtraCard(sendContent, msg.Thought)
 	} else {
 		cardContent, err = buildMarkdownCard(sendContent)
@@ -245,8 +331,9 @@ func (c *FeishuChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]st
 		return []string{msgID}, nil
 	}
 
-	// First attempt: try sending as interactive card
-	msgID, err := c.sendCard(ctx, msg.ChatID, cardContent)
+	// First attempt: try sending as interactive card (scheme B': the final
+	// reply is a NEW message appended AFTER the preserved thinking card).
+	msgID, err := c.sendCardMessage(ctx, msg.ChatID, cardContent)
 	if err == nil {
 		if isToolFeedback {
 			c.RecordToolFeedbackMessage(msg.ChatID, msgID, msg.Content)
@@ -287,14 +374,18 @@ func (c *FeishuChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]st
 
 // handleThinkingCardMessage processes progressive thinking card messages.
 // thinking_card: creates or patches a thinking-only card.
-// thinking_final: replaces the thinking card with the final answer card.
+// thinking_final: marks the thinking card complete (collapsed, preserved).
 func (c *FeishuChannel) handleThinkingCardMessage(ctx context.Context, msg bus.OutboundMessage) ([]string, error) {
 	kind := msg.Context.Raw["message_kind"]
 	chatID := msg.ChatID
+	// Scheme B': the upstream turn id bounds the card to its turn. It is
+	// forwarded into handleThinkingCard so cross-turn increments create a
+	// fresh card instead of leaking into the previous turn's card.
+	turnID := msg.Context.Raw[reefTurnIDKey]
 
 	switch kind {
 	case "thinking_card":
-		return c.handleThinkingCard(ctx, chatID, msg.Content)
+		return c.handleThinkingCard(ctx, chatID, msg.Content, turnID)
 	case "thinking_final":
 		return c.handleThinkingFinal(ctx, chatID, msg.Content)
 	default:
@@ -303,19 +394,84 @@ func (c *FeishuChannel) handleThinkingCardMessage(ctx context.Context, msg bus.O
 }
 
 // handleThinkingCard creates or patches the progressive thinking card.
-func (c *FeishuChannel) handleThinkingCard(ctx context.Context, chatID, reasoning string) ([]string, error) {
+//
+// Scheme B' (cross-turn leakage fix): every card is bound to the turn that
+// created it via reef_turn_id. When a thinking_card increment arrives from a
+// different turn than the existing card (or a turn-aware increment hits a
+// legacy turn-less card), the old card is left untouched — never patched, never
+// deleted — and a fresh card is created for the new turn. The map entry is
+// overwritten with the new turn's card, so each turn gets its own
+// "对话 → 思考卡 → 回复" timeline.
+func (c *FeishuChannel) handleThinkingCard(ctx context.Context, chatID, reasoning, turnID string) ([]string, error) {
 	if existing, ok := c.thinkingCards.Load(chatID); ok {
 		state := existing.(*thinkingCardState)
-		return c.patchThinkingCard(ctx, state.messageID, reasoning)
+		// Cross-turn boundary: same turn -> accumulate + patch increment;
+		// different turn -> keep the old card as-is and start a new card.
+		if turnID != "" && state.turnID != turnID {
+			logger.DebugCF("feishu", "Cross-turn thinking card increment; old card preserved, creating new card",
+				map[string]any{"chat_id": chatID, "old_turn": state.turnID, "new_turn": turnID})
+			return c.createThinkingCard(ctx, chatID, reasoning, turnID)
+		}
+		// Accumulate the increment so the deep thinking card always carries the
+		// full chain of thought (the agent only sends per-iteration deltas).
+		state.accumulatedReasoning += reasoning
+		return c.patchThinkingCard(ctx, chatID, state.messageID, state.accumulatedReasoning, state.steps, state.expanded)
 	}
-	return c.createThinkingCard(ctx, chatID, reasoning)
+	return c.createThinkingCard(ctx, chatID, reasoning, turnID)
 }
 
 // createThinkingCard sends a new thinking card and tracks its message ID.
-func (c *FeishuChannel) createThinkingCard(ctx context.Context, chatID, reasoning string) ([]string, error) {
-	cardContent, err := buildThinkingCard(reasoning)
+func (c *FeishuChannel) createThinkingCard(ctx context.Context, chatID, reasoning, turnID string) ([]string, error) {
+	var cardContent string
+	var err error
+	if c.config.DeepThinkingCard {
+		// Native collapsible panel, expanded while thinking is in progress.
+		// With no steps yet the card is identical to Phase 1's buildDeepThinkingCard.
+		cardContent, err = buildDeepThinkingCardWithSteps(reasoning, []ToolStepCard{}, true)
+		// Phase 3 P2-2: attach the toggle button during create itself (one
+		// shot, no extra PATCH). The msg_id is not known until after create,
+		// so it is omitted and the callback falls back to OpenMessageID.
+		if err == nil {
+			if content, aerr := withCardActions(cardContent, chatID, "", true, false); aerr == nil {
+				cardContent = content
+			}
+		}
+	} else {
+		cardContent, err = buildThinkingCard(reasoning)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("feishu thinking card: %w", err)
+	}
+
+	msgID, err := c.createThinkingCardMessage(ctx, chatID, cardContent)
+	if err != nil {
+		return nil, err
+	}
+
+	state := &thinkingCardState{messageID: msgID, accumulatedReasoning: reasoning, steps: []ToolStepCard{}, expanded: true, turnID: turnID}
+	c.thinkingCards.Store(chatID, state)
+
+	logger.DebugCF("feishu", "Thinking card created", map[string]any{
+		"chat_id":    chatID,
+		"message_id": msgID,
+		"turn_id":    turnID,
+	})
+	return []string{msgID}, nil
+}
+
+// createThinkingCardMessage sends a thinking card message and returns its
+// message ID. Uses the injectable createCardFn hook (tests) falling back to
+// the real Message.Create API, matching the deleteMessageFn injection pattern.
+func (c *FeishuChannel) createThinkingCardMessage(ctx context.Context, chatID, cardContent string) (string, error) {
+	if c.createCardFn != nil {
+		msgID, err := c.createCardFn(ctx, chatID, cardContent)
+		if err != nil {
+			return "", fmt.Errorf("feishu thinking card create: %w", err)
+		}
+		if msgID == "" {
+			return "", fmt.Errorf("feishu thinking card: no message_id returned")
+		}
+		return msgID, nil
 	}
 
 	req := larkim.NewCreateMessageReqBuilder().
@@ -329,54 +485,113 @@ func (c *FeishuChannel) createThinkingCard(ctx context.Context, chatID, reasonin
 
 	resp, err := c.client.Im.V1.Message.Create(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("feishu thinking card create: %w", channels.ErrTemporary)
+		return "", fmt.Errorf("feishu thinking card create: %w", channels.ErrTemporary)
 	}
 	if !resp.Success() {
 		c.invalidateTokenOnAuthError(resp.Code)
-		return nil, fmt.Errorf("feishu thinking card api error (code=%d msg=%s): %w",
+		return "", fmt.Errorf("feishu thinking card api error (code=%d msg=%s): %w",
 			resp.Code, resp.Msg, channels.ErrTemporary)
 	}
 
 	if resp.Data == nil || resp.Data.MessageId == nil {
-		return nil, fmt.Errorf("feishu thinking card: no message_id returned")
+		return "", fmt.Errorf("feishu thinking card: no message_id returned")
 	}
 
-	msgID := *resp.Data.MessageId
-	c.thinkingCards.Store(chatID, &thinkingCardState{messageID: msgID})
-
-	logger.DebugCF("feishu", "Thinking card created", map[string]any{
-		"chat_id":    chatID,
-		"message_id": msgID,
-	})
-	return []string{msgID}, nil
+	return *resp.Data.MessageId, nil
 }
 
 // patchThinkingCard updates an existing thinking card with new reasoning content.
-func (c *FeishuChannel) patchThinkingCard(ctx context.Context, messageID, reasoning string) ([]string, error) {
-	cardContent, err := buildThinkingCard(reasoning)
+func (c *FeishuChannel) patchThinkingCard(ctx context.Context, chatID, messageID, reasoning string, steps []ToolStepCard, expanded bool) ([]string, error) {
+	var cardContent string
+	var err error
+	if c.config.DeepThinkingCard {
+		// reasoning here is the fully accumulated chain of thought; keep the
+		// collapsible panel expanded per the current toggle state.
+		cardContent, err = buildDeepThinkingCardWithSteps(reasoning, steps, expanded)
+	} else {
+		cardContent, err = buildThinkingCard(reasoning)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("feishu thinking card patch: %w", err)
 	}
-
-	req := larkim.NewPatchMessageReqBuilder().
-		MessageId(messageID).
-		Body(larkim.NewPatchMessageReqBodyBuilder().Content(cardContent).Build()).
-		Build()
-
-	resp, err := c.client.Im.V1.Message.Patch(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("feishu thinking card patch: %w", err)
+	// Phase 3: append the toggle button callback actions (deep card only).
+	if c.config.DeepThinkingCard {
+		if content, aerr := withCardActions(cardContent, chatID, messageID, expanded, false); aerr == nil {
+			cardContent = content
+		}
 	}
-	if !resp.Success() {
-		c.invalidateTokenOnAuthError(resp.Code)
-		return nil, fmt.Errorf("feishu thinking card patch api error (code=%d msg=%s): %w",
-			resp.Code, resp.Msg, channels.ErrTemporary)
+
+	// Route through the injectable patch hook (tests) falling back to the real
+	// Patch API, matching the patchCardFn injection style used by handleToggle.
+	patchFn := c.patchCard
+	if c.patchCardFn != nil {
+		patchFn = c.patchCardFn
+	}
+	if err := patchFn(ctx, messageID, cardContent); err != nil {
+		return nil, fmt.Errorf("feishu thinking card patch: %w", err)
 	}
 
 	return []string{messageID}, nil
 }
 
-// handleThinkingFinal replaces the thinking card with the final answer card.
+// setCardHeaderTitle rewrites the card header title. Returns the original
+// content unchanged (no error) when the card cannot be parsed, so the caller
+// can still patch a valid card.
+func setCardHeaderTitle(cardContent, title string) string {
+	var card map[string]any
+	if err := json.Unmarshal([]byte(cardContent), &card); err != nil {
+		return cardContent
+	}
+	header, ok := card["header"].(map[string]any)
+	if !ok {
+		return cardContent
+	}
+	titleObj, ok := header["title"].(map[string]any)
+	if !ok {
+		return cardContent
+	}
+	titleObj["content"] = title
+	data, err := json.Marshal(card)
+	if err != nil {
+		return cardContent
+	}
+	return string(data)
+}
+
+// buildCompletedThinkingCard builds the collapsed "thinking complete" card: it
+// preserves the FULL accumulated reasoning and marks the card with a ✅ header.
+// Deep cards keep the collapsible panel collapsed and carry the toggle button
+// (final=true -> "展开完整思考"), mirroring the withCardActions fold style.
+// Legacy (non-deep) cards keep their markdown body with the ✅ header.
+func (c *FeishuChannel) buildCompletedThinkingCard(chatID string, state *thinkingCardState) (string, error) {
+	var content string
+	var err error
+	if c.config.DeepThinkingCard {
+		content, err = buildDeepThinkingCardWithSteps(state.accumulatedReasoning, state.steps, false)
+	} else {
+		content, err = buildThinkingCard(state.accumulatedReasoning)
+	}
+	if err != nil {
+		return "", fmt.Errorf("feishu completed thinking card: %w", err)
+	}
+	content = setCardHeaderTitle(content, "✅ 思考完成")
+	if c.config.DeepThinkingCard {
+		if withActions, aerr := withCardActions(content, chatID, state.messageID, false, true); aerr == nil {
+			content = withActions
+		}
+	}
+	return content, nil
+}
+
+// handleThinkingFinal marks the turn's thinking card complete at turn end.
+//
+// Scheme B' (time-line flow): the thinking card is NEVER deleted on the remote
+// side — 思考过程必须保留. At every turn teardown the agent publishes
+// thinking_final; this handler collapses the card into its completed state
+// (✅-marked, collapsed, preserving the full accumulated reasoning) and clears
+// the in-memory card state so the next turn starts with a clean slate. No card
+// -> no-op (idempotent); a card already completed by the final-reply path is
+// patched again with the same completed content (harmless).
 func (c *FeishuChannel) handleThinkingFinal(ctx context.Context, chatID, reasoningSummary string) ([]string, error) {
 	existing, ok := c.thinkingCards.LoadAndDelete(chatID)
 	if !ok {
@@ -385,37 +600,41 @@ func (c *FeishuChannel) handleThinkingFinal(ctx context.Context, chatID, reasoni
 	}
 	state := existing.(*thinkingCardState)
 
-	// Build final card: no body content needed — the main answer comes separately.
-	// Just dismiss the thinking card by deleting it.
-	if err := c.deleteThinkingCard(ctx, state.messageID); err != nil {
-		logger.DebugCF("feishu", "Failed to delete thinking card", map[string]any{
-			"message_id": state.messageID,
-			"error":      err.Error(),
-		})
+	// Collapse the card into its completed state instead of deleting it.
+	if completed, cerr := c.buildCompletedThinkingCard(chatID, state); cerr == nil {
+		patchFn := c.patchCard
+		if c.patchCardFn != nil {
+			patchFn = c.patchCardFn
+		}
+		if perr := patchFn(ctx, state.messageID, completed); perr != nil {
+			logger.DebugCF("feishu", "Failed to mark thinking card complete at turn end", map[string]any{
+				"message_id": state.messageID,
+				"error":      perr.Error(),
+			})
+		} else {
+			logger.DebugCF("feishu", "Thinking card finalized (preserved)", map[string]any{
+				"chat_id":    chatID,
+				"message_id": state.messageID,
+			})
+		}
 	}
 
-	logger.DebugCF("feishu", "Thinking card finalized", map[string]any{
-		"chat_id":    chatID,
-		"message_id": state.messageID,
-	})
 	return nil, nil
 }
 
 // deleteThinkingCard deletes a thinking card message.
-func (c *FeishuChannel) deleteThinkingCard(ctx context.Context, messageID string) error {
-	req := larkim.NewDeleteMessageReqBuilder().
-		MessageId(messageID).
-		Build()
-
-	resp, err := c.client.Im.V1.Message.Delete(ctx, req)
-	if err != nil {
-		return fmt.Errorf("feishu thinking card delete: %w", err)
+//
+// Scheme B': thinking cards are NEVER deleted on the remote side (思考过程必须
+// 保留), so this helper currently has no call path — it is kept only as an
+// error-fallback convenience and for potential future use. Uses the injectable
+// deleteMessageFn hook (tests) falling back to deleteMessageAPI, matching
+// DeleteMessage's injection pattern.
+func (c *FeishuChannel) deleteThinkingCard(ctx context.Context, chatID, messageID string) error {
+	deleteFn := c.deleteMessageFn
+	if deleteFn == nil {
+		deleteFn = c.deleteMessageAPI
 	}
-	if !resp.Success() {
-		c.invalidateTokenOnAuthError(resp.Code)
-		return fmt.Errorf("feishu thinking card delete api error (code=%d msg=%s)", resp.Code, resp.Msg)
-	}
-	return nil
+	return deleteFn(ctx, chatID, messageID)
 }
 
 // patchCard patches a card message with raw card content (already JSON).
@@ -1175,6 +1394,16 @@ func appendMediaTags(content, messageType string, mediaRefs []string) string {
 }
 
 // sendCard sends an interactive card message to a chat.
+// sendCardMessage sends a card message and returns its message ID. Uses the
+// injectable sendCardFn hook (tests) falling back to the real sendCard API,
+// matching the patchCardFn/deleteMessageFn injection style.
+func (c *FeishuChannel) sendCardMessage(ctx context.Context, chatID, cardContent string) (string, error) {
+	if c.sendCardFn != nil {
+		return c.sendCardFn(ctx, chatID, cardContent)
+	}
+	return c.sendCard(ctx, chatID, cardContent)
+}
+
 func (c *FeishuChannel) sendCard(ctx context.Context, chatID, cardContent string) (string, error) {
 	req := larkim.NewCreateMessageReqBuilder().
 		ReceiveIdType(larkim.ReceiveIdTypeChatId).
@@ -1317,13 +1546,25 @@ func (c *FeishuChannel) sendFile(ctx context.Context, chatID string, file *os.Fi
 
 	fileKey := *uploadResp.Data.FileKey
 
+	// Send the file with a message type that matches the uploaded file type.
+	// Feishu requires: mp4 -> media (video), opus -> audio, everything else -> file.
+	// A mismatch makes the API fail with error 230055
+	// ("The type of file upload does not match the type of message being sent.").
+	msgType := larkim.MsgTypeFile
+	switch fileType {
+	case "audio":
+		msgType = larkim.MsgTypeAudio
+	case "video":
+		msgType = larkim.MsgTypeMedia
+	}
+
 	// Send file message
 	content, _ := json.Marshal(map[string]string{"file_key": fileKey})
 	req := larkim.NewCreateMessageReqBuilder().
 		ReceiveIdType(larkim.ReceiveIdTypeChatId).
 		Body(larkim.NewCreateMessageReqBodyBuilder().
 			ReceiveId(chatID).
-			MsgType(larkim.MsgTypeFile).
+			MsgType(msgType).
 			Content(string(content)).
 			Build()).
 		Build()

@@ -5,18 +5,16 @@ import (
 	"testing"
 )
 
-// C1-01: State enumeration completeness and transition table correctness
+// C1-01: State enumeration completeness and transition table correctness.
+// P0-2/P0-3/P0-4 gate removal: the state machine is slimmed from 11 to 7 states
+// (GROUNDING / EVALUATING / REVIEWING / FINAL_APPROVAL are removed).
 
 func TestStateEnumCompleteness(t *testing.T) {
-	// All 11 states must be defined as distinct values
+	// All 7 states must be defined as distinct values
 	states := []State{
-		StateGrounding,
 		StatePlanning,
 		StateWaitApproval,
 		StateExecuting,
-		StateEvaluating,
-		StateReviewing,
-		StateFinalApproval,
 		StateCompleted,
 		StatePaused,
 		StateEscalated,
@@ -34,15 +32,9 @@ func TestStateEnumCompleteness(t *testing.T) {
 		seen[s] = true
 	}
 
-	if len(states) != 11 {
-		t.Errorf("expected 11 states, got %d", len(states))
+	if len(states) != 7 {
+		t.Errorf("expected 7 states, got %d", len(states))
 	}
-}
-
-func TestTransitionTableGrounding(t *testing.T) {
-	// GROUNDING → PLANNING | PAUSED | ABORTED
-	expected := []State{StatePlanning, StatePaused, StateAborted}
-	assertTransitions(t, StateGrounding, expected)
 }
 
 func TestTransitionTablePlanning(t *testing.T) {
@@ -58,57 +50,30 @@ func TestTransitionTableWaitApproval(t *testing.T) {
 }
 
 func TestTransitionTableExecuting(t *testing.T) {
-	// EXECUTING → EVALUATING | PAUSED | ESCALATED | ABORTED
-	expected := []State{StateEvaluating, StatePaused, StateEscalated, StateAborted}
+	// EXECUTING → COMPLETED (P0-2/P0-3: 内建验证后直接完成) | PAUSED | ESCALATED | ABORTED
+	expected := []State{StateCompleted, StatePaused, StateEscalated, StateAborted}
 	assertTransitions(t, StateExecuting, expected)
 }
 
-func TestTransitionTableEvaluating(t *testing.T) {
-	// EVALUATING → REVIEWING(PASS) | EXECUTING(FAIL修复) | PAUSED | ESCALATED | ABORTED
-	expected := []State{StateReviewing, StateExecuting, StatePaused, StateEscalated, StateAborted}
-	assertTransitions(t, StateEvaluating, expected)
-}
-
-func TestTransitionTableReviewing(t *testing.T) {
-	// REVIEWING → FINAL_APPROVAL(通过) | EXECUTING(打回) | ESCALATED(升级) | PAUSED | ABORTED
-	expected := []State{StateFinalApproval, StateExecuting, StateEscalated, StatePaused, StateAborted}
-	assertTransitions(t, StateReviewing, expected)
-}
-
-func TestTransitionTableFinalApproval(t *testing.T) {
-	// FINAL_APPROVAL → COMPLETED(通过) | EXECUTING(打回) | PAUSED | ABORTED
-	expected := []State{StateCompleted, StateExecuting, StatePaused, StateAborted}
-	assertTransitions(t, StateFinalApproval, expected)
-}
-
 func TestTransitionTableCompleted(t *testing.T) {
-	// COMPLETED → (终端，不允许转出)
+	// COMPLETED → (terminal, no out-edges)
 	assertTerminal(t, StateCompleted)
 }
 
 func TestTransitionTablePaused(t *testing.T) {
-	// PAUSED → 暂停前状态 | ABORTED
-	// 暂停前状态是动态的，所以只验证 ABORTED 在转换表中
-	// 先验证 ABORTED 在表中
-	if !canTransitionDirect(StatePaused, StateAborted) {
-		t.Errorf("PAUSED should allow transition to ABORTED")
-	}
-
-	// PAUSED 应有且仅有 ABORTED 作为直接可转目标（暂停前状态由引擎层处理）
-	dests := transitions[StatePaused]
-	if len(dests) != 1 || dests[0] != StateAborted {
-		t.Errorf("PAUSED direct transitions should be [ABORTED], got %v", dests)
-	}
+	// PAUSED → EXECUTING (resume) | ABORTED
+	expected := []State{StateExecuting, StateAborted}
+	assertTransitions(t, StatePaused, expected)
 }
 
 func TestTransitionTableEscalated(t *testing.T) {
-	// ESCALATED → EXECUTING/EVALUATING/REVIEWING(用户指示) | ABORTED
-	expected := []State{StateExecuting, StateEvaluating, StateReviewing, StateAborted}
+	// ESCALATED → EXECUTING (resume) | ABORTED
+	expected := []State{StateExecuting, StateAborted}
 	assertTransitions(t, StateEscalated, expected)
 }
 
 func TestTransitionTableAborted(t *testing.T) {
-	// ABORTED → (终端，不允许转出)
+	// ABORTED → (terminal, no out-edges)
 	assertTerminal(t, StateAborted)
 }
 
@@ -134,17 +99,13 @@ func TestIllegalTransitionAbortedToPlanning(t *testing.T) {
 	}
 }
 
-func TestIllegalTransitionGroundingToCompleted(t *testing.T) {
-	err := CanTransition(StateGrounding, StateCompleted)
+func TestIllegalTransitionExecutingToPlanning(t *testing.T) {
+	err := CanTransition(StateExecuting, StatePlanning)
 	if err == nil {
-		t.Fatal("expected error for GROUNDING → COMPLETED, got nil")
+		t.Fatal("expected error for EXECUTING → PLANNING, got nil")
 	}
-}
-
-func TestIllegalTransitionExecutingToGrounding(t *testing.T) {
-	err := CanTransition(StateExecuting, StateGrounding)
-	if err == nil {
-		t.Fatal("expected error for EXECUTING → GROUNDING, got nil")
+	if !errors.Is(err, ErrIllegalTransition) {
+		t.Errorf("expected ErrIllegalTransition, got %v", err)
 	}
 }
 
@@ -156,7 +117,7 @@ func TestIllegalTransitionCompletedToAborted(t *testing.T) {
 }
 
 func TestIllegalTransitionSameState(t *testing.T) {
-	// 自循环不应被允许（除非 PAUSED→PAUSED 等特殊场景，但设计中不含）
+	// Self-loops should be rejected.
 	err := CanTransition(StateExecuting, StateExecuting)
 	if err == nil {
 		t.Fatal("expected error for EXECUTING → EXECUTING (self-loop), got nil")
@@ -179,15 +140,12 @@ func TestEscalatedCanAbort(t *testing.T) {
 	}
 }
 
-// --- CAN transition (positive cases) ---
+// --- CAN transition (positive cases, 7-state table) ---
 
 func TestCanTransitionValid(t *testing.T) {
 	cases := []struct {
 		from, to State
 	}{
-		{StateGrounding, StatePlanning},
-		{StateGrounding, StatePaused},
-		{StateGrounding, StateAborted},
 		{StatePlanning, StateWaitApproval},
 		{StatePlanning, StatePaused},
 		{StatePlanning, StateAborted},
@@ -195,28 +153,13 @@ func TestCanTransitionValid(t *testing.T) {
 		{StateWaitApproval, StatePlanning}, // 打回
 		{StateWaitApproval, StatePaused},
 		{StateWaitApproval, StateAborted},
-		{StateExecuting, StateEvaluating},
+		{StateExecuting, StateCompleted},
 		{StateExecuting, StatePaused},
 		{StateExecuting, StateEscalated},
 		{StateExecuting, StateAborted},
-		{StateEvaluating, StateReviewing},
-		{StateEvaluating, StateExecuting}, // FAIL修复
-		{StateEvaluating, StatePaused},
-		{StateEvaluating, StateEscalated},
-		{StateEvaluating, StateAborted},
-		{StateReviewing, StateFinalApproval},
-		{StateReviewing, StateExecuting}, // 打回
-		{StateReviewing, StateEscalated}, // 升级
-		{StateReviewing, StatePaused},
-		{StateReviewing, StateAborted},
-		{StateFinalApproval, StateCompleted},
-		{StateFinalApproval, StateExecuting}, // 打回
-		{StateFinalApproval, StatePaused},
-		{StateFinalApproval, StateAborted},
+		{StatePaused, StateExecuting}, // resume
 		{StatePaused, StateAborted},
-		{StateEscalated, StateExecuting},
-		{StateEscalated, StateEvaluating},
-		{StateEscalated, StateReviewing},
+		{StateEscalated, StateExecuting}, // resume
 		{StateEscalated, StateAborted},
 	}
 
@@ -261,21 +204,15 @@ func assertTransitions(t *testing.T, from State, expected []State) {
 	t.Helper()
 	dests, ok := transitions[from]
 	if !ok {
-		t.Fatalf("no transitions defined for state %q", from)
+		t.Fatalf("no transitions defined for %s", from)
 	}
-
-	// Build set for comparison
+	if len(dests) != len(expected) {
+		t.Fatalf("%s transitions = %v (len %d), want %v (len %d)", from, dests, len(dests), expected, len(expected))
+	}
 	gotSet := make(map[State]bool)
 	for _, d := range dests {
 		gotSet[d] = true
 	}
-
-	if len(dests) != len(expected) {
-		t.Errorf("%s: expected %d destinations, got %d (expected=%v, got=%v)",
-			from, len(expected), len(dests), expected, dests)
-		return
-	}
-
 	for _, e := range expected {
 		if !gotSet[e] {
 			t.Errorf("%s: missing expected destination %q in %v", from, e, dests)

@@ -11,13 +11,25 @@ import (
 // ────────────────────────────────────────────────────────────
 
 type mockExecutorClient struct {
-	submitCalls []string
+	submitCalls []string // SubmitTask calls (legacy fire-and-forget path)
+	syncCalls   []string // ExecuteSync calls (P0-1 sync path)
 	submitOut   string
 	submitErr   error
 }
 
 func (m *mockExecutorClient) SubmitTask(role, task string) (string, error) {
 	m.submitCalls = append(m.submitCalls, task)
+	if m.submitErr != nil {
+		return "", m.submitErr
+	}
+	return m.submitOut, nil
+}
+
+// ExecuteSync is part of the ExecutorClient contract. This mock returns the
+// same output as SubmitTask immediately (fire-and-forget simulation) unless
+// a pre-configured error should be surfaced.
+func (m *mockExecutorClient) ExecuteSync(role, task string, timeout time.Duration) (string, error) {
+	m.syncCalls = append(m.syncCalls, task)
 	if m.submitErr != nil {
 		return "", m.submitErr
 	}
@@ -51,11 +63,52 @@ func TestSubmitSubtask(t *testing.T) {
 	if !strings.Contains(result, "artifact") {
 		t.Errorf("result does not contain 'artifact': %q", result)
 	}
-	if len(client.submitCalls) != 1 {
-		t.Fatalf("expected 1 submit call, got %d", len(client.submitCalls))
+	// submitSubtask must route through ExecuteSync (P0-1), not SubmitTask.
+	if len(client.syncCalls) != 1 {
+		t.Fatalf("expected 1 ExecuteSync call, got %d", len(client.syncCalls))
 	}
-	if !strings.Contains(client.submitCalls[0], task.Description) {
-		t.Errorf("submit task description mismatch: %q", client.submitCalls[0])
+	if len(client.submitCalls) != 0 {
+		t.Errorf("expected 0 SubmitTask calls, got %d", len(client.submitCalls))
+	}
+	if !strings.Contains(client.syncCalls[0], task.Description) {
+		t.Errorf("submit task description mismatch: %q", client.syncCalls[0])
+	}
+}
+
+// TestSubmitSubtaskUsesExecuteSync verifies the EXECUTING phase routes subtask
+// execution through the synchronous ExecuteSync path (P0-1) instead of the
+// fire-and-forget SubmitTask path (E1/E2 root-cause fix).
+func TestSubmitSubtaskUsesExecuteSync(t *testing.T) {
+	client := &mockExecutorClient{submitOut: "sync-executed"}
+
+	task := TaskNode{
+		TaskID:      "t-sync",
+		Description: "generate login module",
+		MustHaves:   []string{"auth"},
+		Rubric:      "tests pass",
+	}
+
+	result, err := submitSubtask(client, &task)
+	if err != nil {
+		t.Fatalf("submitSubtask: %v", err)
+	}
+	if result != "sync-executed" {
+		t.Errorf("result = %q, want %q", result, "sync-executed")
+	}
+	if len(client.syncCalls) != 1 {
+		t.Errorf("ExecuteSync calls = %d, want 1", len(client.syncCalls))
+	}
+	if len(client.submitCalls) != 0 {
+		t.Errorf("SubmitTask calls = %d, want 0 (must use ExecuteSync)", len(client.submitCalls))
+	}
+	if len(client.syncCalls) == 0 {
+		t.Fatal("no ExecuteSync call recorded; cannot assert description")
+	}
+	if !strings.Contains(client.syncCalls[0], "generate login module") {
+		t.Errorf("sync call description mismatch: %q", client.syncCalls[0])
+	}
+	if !strings.Contains(client.syncCalls[0], "auth") {
+		t.Errorf("sync call missing must_have: %q", client.syncCalls[0])
 	}
 }
 
@@ -464,7 +517,10 @@ func TestSubmitSubtaskContext(t *testing.T) {
 		t.Fatalf("submitSubtask: %v", err)
 	}
 
-	call := client.submitCalls[0]
+	if len(client.syncCalls) == 0 {
+		t.Fatal("no ExecuteSync call recorded")
+	}
+	call := client.syncCalls[0]
 	for _, mh := range task.MustHaves {
 		if !strings.Contains(call, mh) {
 			t.Errorf("submit call missing must_have %q in: %s", mh, call)

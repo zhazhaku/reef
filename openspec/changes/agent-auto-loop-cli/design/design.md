@@ -163,6 +163,23 @@ type AutoLoopOrchestrator struct {
     plan          *ExecutionPlan      // 当前执行计划 (DAG)
     planSeq       int                 // 执行计划序号
 
+    // 任务队列：保存来自用户消息 / /auto run 的待执行任务。
+    // 审查修正 (Bug 4/5): 队列元素必须携带 Channel/ChatID，
+    // 以便执行完成后把结果投递回正确的用户会话。
+    taskQueue []QueuedTask
+    // 执行历史：ProcessQueue 完成后追加记录，供 /auto history 查询。
+    // 审查修正 (Bug 4): 原设计仅从 plan.Tasks 派生历史，队列执行不落历史。
+    history []HistoryEntry
+
+    // ProcessFunc: 本地执行回调（由 AgentLoop 注入），
+    // 处理一条队列任务并返回 (结果文本, 错误)。
+    // 审查修正 (Bug 4): 返回值必须被接收、记录到 history 并通过 OnResult 回传。
+    ProcessFunc func(ctx context.Context, instruction string) (string, error)
+    // OnResult: 执行结果回传回调，由 AgentLoop 注入，
+    // 负责把结果/错误发送回原用户渠道。
+    // 审查修正 (Bug 4/5): 保证用户能看到执行结果，而不是"任务已入队"后无响应。
+    OnResult func(channel, chatID, result string)
+
     // 依赖组件
     planner     *TaskPlanner
     clientPool  *ClientPool
@@ -176,6 +193,8 @@ type AutoLoopOrchestrator struct {
     tickerCh    chan time.Time
     doneCh      chan struct{}
     stopCh      chan struct{}
+    started     bool          // 审查修正 (Bug 6): 标记 Start() 是否已调用
+    taskSeq     atomic.Int64  // 任务/历史 ID 自增序列
 
     // 事件总线
     eventBus    bus.Bus
@@ -183,6 +202,24 @@ type AutoLoopOrchestrator struct {
     // 统计
     completedCount int
     failedCount    int
+}
+
+// QueuedTask 表示队列中的一条待执行任务。
+// 审查修正 (Bug 5): 携带 Channel/ChatID 以便结果回传。
+type QueuedTask struct {
+    ID      string
+    Channel string
+    ChatID  string
+    Content string
+}
+
+// HistoryEntry 表示一条执行历史记录。
+// 审查修正 (Bug 4): ProcessQueue 每次执行后写入，/auto history 读取。
+type HistoryEntry struct {
+    ID           string
+    Instruction  string
+    Status       string // "completed" / "failed"
+    ErrorMessage string
 }
 
 // ExecutionPlan 表示一次 /auto run 的执行计划
@@ -275,8 +312,24 @@ func (o *AutoLoopOrchestrator) SubmitRawTask(ctx context.Context, instruction st
 }
 
 // Stop 停止当前执行
+// 审查修正 (Bug 6): 需要停止 ticker goroutine（close stopCh + ticker.Stop()），
+// 否则周期轮询不会随模式切换/停止而退出。
 func (o *AutoLoopOrchestrator) Stop() {
-    close(o.stopCh)
+    o.mu.Lock()
+    if !o.started {
+        o.mu.Unlock()
+        return
+    }
+    o.started = false
+    if o.ticker != nil {
+        o.ticker.Stop()
+    }
+    select {
+    case <-o.stopCh:
+    default:
+        close(o.stopCh)
+    }
+    o.mu.Unlock()
     o.cleanup()
 }
 
@@ -296,6 +349,152 @@ func (o *AutoLoopOrchestrator) Trigger() {
     case o.tickerCh <- time.Now():
     default:
     }
+}
+
+// Start 启动周期 ticker goroutine，使 tickerCh 每 1s 产生一次脉冲。
+// 审查修正 (Bug 6): 原设计只提供 Trigger() 手动触发，
+// 没有任何后台 goroutine 周期驱动 tickerCh，
+// 导致 AgentLoop.Run 的 `case <-orchestrator.Tick()` 永不触发、
+// PollQueue 不自动运行。必须在 orchestrator 初始化后调用 Start()。
+func (o *AutoLoopOrchestrator) Start() {
+    o.mu.Lock()
+    defer o.mu.Unlock()
+    if o.started {
+        return
+    }
+    o.started = true
+    o.ticker = time.NewTicker(1 * time.Second)
+    go func() {
+        for {
+            select {
+            case t := <-o.ticker.C:
+                select {
+                case o.tickerCh <- t:
+                default:
+                }
+            case <-o.stopCh:
+                return
+            }
+        }
+    }()
+}
+
+// EnqueueMessage 将一条消息加入任务队列。
+// 审查修正 (Bug 5): 签名携带 channel/chatID，
+// 队列任务执行完成后可投递结果回原会话。
+func (o *AutoLoopOrchestrator) EnqueueMessage(channel, chatID, content string) {
+    o.mu.Lock()
+    defer o.mu.Unlock()
+    o.taskQueue = append(o.taskQueue, QueuedTask{
+        ID:      nextTaskID(o.taskSeq.Add(1)),
+        Channel: channel,
+        ChatID:  chatID,
+        Content: content,
+    })
+    // 入队后立即触发一轮 poll，避免等待 ticker 造成延迟。
+    o.Trigger()
+}
+
+// ProcessQueue 从队列取出一条任务并执行。
+// 审查修正 (Bug 4): 必须接收 ProcessFunc 的 (result, err)，
+// 写入 history，并通过 OnResult 将结果/错误回传用户。
+// 审查修正 (Bug 4 延伸 / P0-2): ProcessFunc 必须通过 WithTaskContext 携带
+// task.Channel/task.ChatID，否则结果无法定位回真实渠道（见 spec S12.8）。
+// 职责边界（P1-3）: ProcessQueue 只负责"逐任务执行"（取队首 → ProcessFunc →
+// history + OnResult），批量就绪收集与并行度裁剪由 PollQueue 负责。
+func (o *AutoLoopOrchestrator) ProcessQueue() {
+    o.mu.Lock()
+    if len(o.taskQueue) == 0 {
+        o.mu.Unlock()
+        return
+    }
+    task := o.taskQueue[0]
+    o.taskQueue = o.taskQueue[1:]
+    o.mu.Unlock()
+
+    // 竞态说明 (P1-6): history 按"最终完成顺序"记录，而非"提交顺序"；
+    // 若需严格顺序，可在 ProcessFunc 前先插入 status="running" 的占位条目。
+    entry := HistoryEntry{
+        ID:          nextTaskID(int(o.taskSeq.Add(1))),
+        Instruction: task.Content,
+        Status:      "completed",
+    }
+    if o.ProcessFunc != nil {
+        // 关键: 将队列任务携带的渠道信息注入 context，供 ProcessFunc 内部
+        // 通过 ChannelFromContext(ctx)/ChatIDFromContext(ctx) 取回。
+        execCtx := WithTaskContext(context.Background(), task.Channel, task.ChatID)
+        result, err := o.ProcessFunc(execCtx, task.Content)
+        if err != nil {
+            entry.Status = "failed"
+            entry.ErrorMessage = err.Error()
+            if o.OnResult != nil {
+                o.OnResult(task.Channel, task.ChatID, "任务执行失败："+err.Error())
+            }
+        } else if o.OnResult != nil {
+            o.OnResult(task.Channel, task.ChatID, result)
+        }
+    }
+    o.mu.Lock()
+    o.history = append(o.history, entry)
+    if len(o.history) > 100 {
+        o.history = o.history[len(o.history)-100:]
+    }
+    o.mu.Unlock()
+}
+
+// context 工具函数（审查修正 P0-2）: 在队列任务执行链中传递原始渠道信息。
+// ProcessQueue → WithTaskContext → ProcessFunc → ChannelFromContext/ChatIDFromContext
+// → ProcessDirectWithChannel(channel, chatID) → 结果投递回原会话。
+type contextKey int
+
+const (
+    ctxKeyChannel contextKey = iota
+    ctxKeyChatID
+)
+
+// WithTaskContext 返回携带渠道信息的 context。
+func WithTaskContext(ctx context.Context, channel, chatID string) context.Context {
+    ctx = context.WithValue(ctx, ctxKeyChannel, channel)
+    ctx = context.WithValue(ctx, ctxKeyChatID, chatID)
+    return ctx
+}
+
+// ChannelFromContext 从 context 中读取原始渠道（空串表示未设置）。
+func ChannelFromContext(ctx context.Context) string {
+    if v, ok := ctx.Value(ctxKeyChannel).(string); ok {
+        return v
+    }
+    return ""
+}
+
+// ChatIDFromContext 从 context 中读取原始 ChatID（空串表示未设置）。
+func ChatIDFromContext(ctx context.Context) string {
+    if v, ok := ctx.Value(ctxKeyChatID).(string); ok {
+        return v
+    }
+    return ""
+}
+
+// ListHistory 返回最近执行历史。
+// 审查修正 (Bug 4): 优先返回真实执行历史（队列执行记录），
+// 而不是仅从 plan.Tasks 派生（plan 为 nil 时为空）。
+func (o *AutoLoopOrchestrator) ListHistory() []HistoryEntry {
+    o.mu.Lock()
+    defer o.mu.Unlock()
+    out := make([]HistoryEntry, len(o.history))
+    copy(out, o.history)
+    return out
+}
+
+// ListQueue 返回当前队列内容（按 FIFO 顺序）。
+func (o *AutoLoopOrchestrator) ListQueue() []string {
+    o.mu.Lock()
+    defer o.mu.Unlock()
+    out := make([]string, 0, len(o.taskQueue))
+    for _, t := range o.taskQueue {
+        out = append(out, t.Content)
+    }
+    return out
 }
 
 // Poll 执行一次完整的轮询（AgentLoop.Run 中 ticker case 调用）
@@ -720,6 +919,12 @@ type AgentLoop struct {
 func (al *AgentLoop) Run(ctx context.Context) error {
     // ... 现有初始化逻辑 ...
 
+    // 审查修正 (Bug 6): AgentLoop 创建 orchestrator 后必须启动周期 ticker，
+    // 否则 `case <-al.orchestrator.Tick()` 永不触发、PollQueue 不自动运行。
+    if al.orchestrator != nil {
+        al.orchestrator.Start()
+    }
+
     ticker := time.NewTicker(1 * time.Second)
     defer ticker.Stop()
 
@@ -729,14 +934,21 @@ func (al *AgentLoop) Run(ctx context.Context) error {
             // 现有消息处理逻辑...
 
             // 新增: Auto/Manual 模式路由
-            if al.orchestrator != nil {
-                mode := al.orchestrator.GetMode()
-                if mode == ModeAuto || mode == ModeManual {
-                    if !commands.IsCommand(msg.Content) {
-                        // 非命令消息 → 入队
-                        al.orchestrator.EnqueueMessage(msg.Content)
-                        continue
-                    }
+            // 审查修正 (Bug 1/2): 模式必须从 modeStore 读取（GetMode 已识别
+            // "auto"/"manual"），而不是只依赖 orchestrator 内部字段——
+            // modeStore 是持久化的事实来源，orchestrator 内部状态需与之同步。
+            convID := msg.Channel + ":" + msg.ChatID
+            mode, err := al.modeStore.GetMode(ctx, convID)
+            if err == nil && (mode == ModeAuto || mode == ModeManual) {
+                if !commands.IsCommand(msg.Content) {
+                    // 非命令消息 → 入队（携带渠道信息，供结果回传）
+                    al.orchestrator.EnqueueMessage(msg.Channel, msg.ChatID, msg.Content)
+                    // 审查修正 (Bug 5 + P2-1): 入队后立即回复确认（含队列深度），
+                    // 文案与实际实现一致（实际代码: "任务已加入队列（队列深度: %d）"）
+                    al.orchestrator.Trigger() // 立即触发一轮 poll，不等 ticker 周期
+                    al.sendModeSwitchReply(msg.Channel, msg.ChatID,
+                        fmt.Sprintf("任务已加入队列（队列深度: %d）", al.orchestrator.QueueDepth()))
+                    continue
                 }
             }
 
@@ -744,11 +956,54 @@ func (al *AgentLoop) Run(ctx context.Context) error {
             // 现有心跳处理...
 
         case <-al.orchestrator.Tick():   // 新增: Orchestrator 轮询
-            al.orchestrator.Poll(ctx)
-
-        case <-al.orchestrator.Done():   // 新增: Orchestrator 完成
-            al.orchestrator.OnComplete()
+            // 审查修正 (P1-2): 实际实现调用 PollQueue(context.Background())
+            // （Poll 为 DAG 计划轮询，仅处理 plan 相关逻辑；
+            //   队列任务走 PollQueue → ProcessQueue 路径）
+            al.orchestrator.PollQueue(context.Background())
         }
+    }
+}
+```
+
+### 4.1 模式切换路径 — handleConversationModeSwitch
+
+**审查修正 (Bug 3/7)**: 原设计未覆盖 `/auto`、`/manual` 模式切换命令，导致
+`ModeCmdSwitchToAuto` / `ModeCmdSwitchToManual` 落入 `default: return false`，
+Auto 拦截永不触发。同时 `HandleModeSwitch` 为死代码（从未被调用）。
+
+统一修正为：`handleConversationModeSwitch` 增加 Auto/Manual 分支，
+并复用 `HandleModeSwitch` 生成回复文本：
+
+```go
+// handleConversationModeSwitch — 模式切换命令的统一入口
+func (al *AgentLoop) handleConversationModeSwitch(ctx context.Context, msg bus.InboundMessage) bool {
+    convID := msg.Channel + ":" + msg.ChatID
+    cmd := detectModeCommand(msg.Content)
+    switch cmd {
+    case ModeCmdSwitchToChat, ModeCmdSwitchToHermes,
+         ModeCmdSwitchToAuto, ModeCmdSwitchToManual:
+        var target ConversationMode
+        switch cmd {
+        case ModeCmdSwitchToChat:   target = ModeChat
+        case ModeCmdSwitchToHermes: target = ModeHermes
+        case ModeCmdSwitchToAuto:   target = ModeAuto
+        case ModeCmdSwitchToManual: target = ModeManual
+        }
+        if err := al.modeStore.SetMode(ctx, convID, target); err != nil {
+            al.sendModeSwitchReply(msg.Channel, msg.ChatID, "模式切换失败，请重试。")
+            return true
+        }
+        // 同步 orchestrator 内部状态，保证 GetMode() 与 modeStore 一致
+        if al.orchestrator != nil {
+            al.orchestrator.SetMode(target)
+        }
+        al.sendModeSwitchReply(msg.Channel, msg.ChatID, HandleModeSwitch(cmd))
+        return true
+    case ModeCmdShowMode:
+        al.sendModeSwitchReply(msg.Channel, msg.ChatID, HandleModeSwitch(cmd))
+        return true
+    default:
+        return false
     }
 }
 ```
@@ -813,20 +1068,87 @@ func handleAutoRun(ctx context.Context, req Request, rt *Runtime) error {
 type Runtime struct {
     // ... 已有字段 ...
     Orchestrator *AgentLoopOrchestrator  // 新增
+
+    // 审查修正 (Bug 2/5): SetAutoMode 签名必须携带 channel/chatID，
+    // 以便 wiring 时调用 modeStore.SetMode 持久化（否则 Run() 从 modeStore
+    // 读取的永远是旧模式，Auto 拦截永不触发）。
+    SetAutoMode func(channel, chatID, mode string) (string, error)
+    // 其余回调（EnqueueAutoMessage / RunAutoStep / StopAuto / GetAutoQueue /
+    // GetAutoHistory / GetAutoStatus / SetAutoLoopCount）由 AgentLoop wiring。
+}
+```
+
+### 6.1 SetAutoMode 的 wiring 要求
+
+**审查修正 (Bug 2)**: wiring 时必须**双写**——先 `modeStore.SetMode(ctx, convID, target)`，
+再 `orch.SetMode(target)`，保证持久化状态与 orchestrator 内部状态一致：
+
+```go
+rt.SetAutoMode = func(channel, chatID, mode string) (string, error) {
+    var target ConversationMode
+    switch mode {
+    case "auto":   target = ModeAuto
+    case "manual": target = ModeManual
+    case "chat":   target = ModeChat
+    case "hermes": target = ModeHermes
+    default:       return "", fmt.Errorf("Invalid mode: %s", mode)
+    }
+    convID := channel + ":" + chatID
+    prev := orch.GetMode()
+    if al.modeStore != nil {
+        if err := al.modeStore.SetMode(context.Background(), convID, target); err != nil {
+            return "", err
+        }
+    }
+    _ = orch.SetMode(target)
+    return prev.String(), nil
 }
 ```
 
 ## 7. 初始化流程 — `pkg/agent/agent_init.go`
 
+**审查修正 (P1-1)**: 实际代码中 wiring 分两步——`NewAgentLoop()`（agent_init.go）
+只负责**创建 + Start()**；`ProcessFunc`/`OnResult`/`SetAutoMode` 等回调在
+`agent_command.go` 的 `NewAgentInstance()`（构建 commands.Runtime 时）中 wiring。
+两处职责必须分开，避免实现者把 wiring 全部塞进 NewAgentLoop。
+
 ```go
+// 第 1 步: agent_init.go — 仅创建 + 启动周期 ticker
 func NewAgentLoop(...) *AgentLoop {
     // ... 现有初始化 ...
 
-    // 创建 AutoLoopOrchestrator
+    // 创建 AutoLoopOrchestrator（仅注册状态机，不接回调）
     orchestrator := NewAutoLoopOrchestrator(scheduler, registry, eventBus)
     al.orchestrator = orchestrator
 
+    // 审查修正 (Bug 6): 启动周期 ticker goroutine，
+    // 否则 Tick() channel 无脉冲、PollQueue 永不自动运行。
+    orchestrator.Start()
+
     return al
+}
+```
+
+```go
+// 第 2 步: agent_command.go — NewAgentInstance / buildCommandsRuntime 中 wiring
+// 审查修正 (Bug 4 + P0-3): ProcessFunc 必须从 context 读取真实渠道，
+// 禁止硬编码 "cli"/"auto"（会导致 "channel cli not found" 投递失败）。
+// 渠道由 ProcessQueue 的 WithTaskContext 注入（见 §3.1）。
+orch.ProcessFunc = func(ctx context.Context, instruction string) (string, error) {
+    channel := ChannelFromContext(ctx)
+    if channel == "" {
+        channel = "cli"
+    }
+    chatID := ChatIDFromContext(ctx)
+    if chatID == "" {
+        chatID = "auto"
+    }
+    return al.ProcessDirectWithChannel(ctx, instruction, "auto-task", channel, chatID)
+}
+
+// 审查修正 (Bug 4 + P0-3): OnResult 把执行结果投递回原用户会话。
+orch.OnResult = func(channel, chatID, result string) {
+    al.sendModeSwitchReply(channel, chatID, result)
 }
 ```
 

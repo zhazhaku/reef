@@ -203,7 +203,55 @@ func runSchema(db *sql.DB) error {
 			return err
 		}
 	}
+
+	// U4 migration: add sender / sender_type columns to the messages table.
+	// ensureColumn is idempotent (PRAGMA table_info check -> conditional
+	// ALTER TABLE ADD COLUMN), so existing databases keep their ~840 rows.
+	if err := ensureColumn(db, "messages", "sender", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "messages", "sender_type", "TEXT NOT NULL DEFAULT 'user'"); err != nil {
+		return err
+	}
+
+	// B-1 (UI chatroom steps): store the serialized agent step metadata
+	// (thought / tool_call / tool_result) alongside chatroom messages so the
+	// UI can replay execution steps after a session switch. Empty on legacy
+	// rows and on non-step messages.
+	if err := ensureColumn(db, "messages", "step_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// ensureColumn adds a column to an existing table if it is absent (SQLite).
+// It is safe to run repeatedly: the PRAGMA table_info scan short-circuits when
+// the column already exists and no ALTER is issued.
+func ensureColumn(db *sql.DB, table, column, ddl string) error {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + ddl)
+	return err
 }
 
 // checkFTS5Support verifies that SQLite has FTS5 with trigram tokenizer enabled.

@@ -56,7 +56,7 @@ func createStoreOnlyGoal(t *testing.T, store *Store, goalID, title string) {
 	g := Goal{
 		GoalID:      goalID,
 		Description: title,
-		State:       StateGrounding,
+		State:       StatePlanning,
 		CreatedAt:   time.Now(),
 		UpdatedAt:   time.Now(),
 	}
@@ -73,8 +73,8 @@ func createStoreOnlyGoal(t *testing.T, store *Store, goalID, title string) {
 		GoalID:      goalID,
 		PlanVersion: "1.0",
 		Tasks: []TaskNode{
-			{TaskID: "t-001", Description: "subtask 1", State: StateGrounding},
-			{TaskID: "t-002", Description: "subtask 2", State: StateGrounding},
+			{TaskID: "t-001", Description: "subtask 1", State: StatePlanning},
+			{TaskID: "t-002", Description: "subtask 2", State: StatePlanning},
 		},
 	}
 	_ = store.SavePlan(goalID, plan)
@@ -339,7 +339,7 @@ func TestAPIReply(t *testing.T) {
 	api.RegisterRoutes(mux)
 
 	body := map[string]string{
-		"gate":    "ground",
+		"gate":    "plan",
 		"action":  "answer",
 		"content": "the target platform is web and mobile",
 	}

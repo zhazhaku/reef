@@ -172,7 +172,7 @@ func generateTaskDAG(goalID string, route PlanRoute, goalDef GoalDefinition) []T
 		tasks = append(tasks, TaskNode{
 			TaskID:       taskID(goalID, phase),
 			Description:  desc,
-			State:        StateGrounding, // tasks start in GROUNDING; engine transitions to EXECUTING
+			State:        StatePlanning, // P0-2/3/4: 7-state machine; TaskNode initial state uses PLANNING
 			Dependencies: deps,
 			MustHaves:    mustHaves,
 			Rubric:       rubric,

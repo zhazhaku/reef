@@ -27,6 +27,16 @@ type Message struct {
 	TokenCount              int           `json:"tokenCount"`
 	CreatedAt               time.Time     `json:"createdAt"`
 	Parts                   []MessagePart `json:"parts,omitempty"`
+	// Sender holds the original sender display name for UI chatroom messages
+	// (U4 migration). Empty on legacy rows; readers fall back to Role.
+	Sender string `json:"sender,omitempty"`
+	// SenderType holds the UI ChatMessage sender type ("user"/"agent"/"system")
+	// independently of the provider Role, so "system" is not lost (U4).
+	SenderType string `json:"senderType,omitempty"`
+	// StepJSON holds the serialized agent step metadata (thought / tool_call /
+	// tool_result) for UI chatroom messages (B-1). Empty on legacy rows and on
+	// non-step messages; readers unmarshal it back into the UI step payload.
+	StepJSON string `json:"stepJson,omitempty"`
 }
 
 // MessagePart holds structured content (tool calls, media, etc.)

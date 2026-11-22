@@ -251,7 +251,35 @@ func (h *APIHandler) handleDetail(w http.ResponseWriter, r *http.Request, goalID
 		response["reviews"] = []interface{}{}
 	}
 
+	// List artifacts from the task's artifacts/ directory.
+	response["artifacts"] = h.listArtifacts(goalID)
+
 	writeJSON(w, http.StatusOK, response)
+}
+
+// listArtifacts scans <taskDir>/artifacts/ and returns file summaries.
+func (h *APIHandler) listArtifacts(goalID string) []map[string]interface{} {
+	dir := filepath.Join(h.store.BasePath, goalID, "artifacts")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []map[string]interface{}{}
+	}
+	out := make([]map[string]interface{}, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, map[string]interface{}{
+			"name":     e.Name(),
+			"size":     info.Size(),
+			"modified": info.ModTime(),
+		})
+	}
+	return out
 }
 
 // ────────────────────────────────────────────────────────────
@@ -367,19 +395,16 @@ func (h *APIHandler) handleInsert(w http.ResponseWriter, r *http.Request, goalID
 	// Attempt to reply via the plan gate (insert during planning/executing).
 	err := h.engine.Reply("plan", goalID, "insert", requirement)
 	if err != nil {
-		// Fallback: try ground gate.
-		err = h.engine.Reply("ground", goalID, "insert", requirement)
-		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]interface{}{
-				"success":      true,
-				"action":       "insert",
-				"goal_id":      goalID,
-				"logged":       true,
-				"gate_reply":   "failed",
-				"gate_reason":  err.Error(),
-			})
-			return
-		}
+		// P0-4: the ground gate was removed — plan is the only gate.
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success":      true,
+			"action":       "insert",
+			"goal_id":      goalID,
+			"logged":       true,
+			"gate_reply":   "failed",
+			"gate_reason":  err.Error(),
+		})
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -401,7 +426,7 @@ func (h *APIHandler) handleReply(w http.ResponseWriter, r *http.Request, goalID 
 		return
 	}
 
-	gate := body["gate"]     // "ground", "plan", "final"
+	gate := body["gate"]     // "plan" (P0-4: ground/final gates removed)
 	action := body["action"] // "answer", "approve", "reject"
 	content := body["content"]
 

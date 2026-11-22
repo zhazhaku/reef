@@ -118,12 +118,13 @@ func safeCall(fn func()) {
 
 // ===================== Notify Methods (CallbackNotifier) =====================
 
-// NotifyTaskCreated fires when a new LHT goal is created and enters GROUNDING.
+// NotifyTaskCreated fires when a new LHT goal is created. P0-4 砍门后新任务
+// 直接进入 PLANNING（GROUNDING 已删除）。
 func (n *CallbackNotifier) NotifyTaskCreated(goalID, description, channel, chatID string) {
 	if n.OnTaskCreated != nil {
 		safeCall(func() { n.OnTaskCreated(goalID, description) })
 	}
-	text := fmt.Sprintf("[LHT] 新任务 %s 已创建: %s\n状态: GROUNDING — 正在对齐目标...", goalID, description)
+	text := fmt.Sprintf("[LHT] 新任务 %s 已创建: %s\n状态: PLANNING — 正在生成计划...", goalID, description)
 	n.send(channel, chatID, text)
 }
 

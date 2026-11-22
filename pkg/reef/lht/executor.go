@@ -16,10 +16,24 @@ import (
 // ExecutorClient — abstraction for executing tasks via reef.
 // ────────────────────────────────────────────────────────────
 
-// ExecutorClient abstracts the task submission interface.
+// ExecutorClient abstracts the task execution interface.
 // In production this wraps reef_submit_task; mock implementations are used in tests.
+//
+// Deprecated: SubmitTask is the fire-and-forget legacy submission path. It
+// returns only the task ID and never confirms the task actually completed,
+// which allowed the engine to advance without real subtask results (P0 bug
+// E1). Prefer ExecuteSync for new code.
 type ExecutorClient interface {
+	// SubmitTask submits a task and returns its ID without waiting for the
+	// result.
+	//
+	// Deprecated: use ExecuteSync instead.
 	SubmitTask(role, taskDescription string) (string, error)
+
+	// ExecuteSync submits a task with the given role and blocks until the
+	// task reaches a terminal state, returning the final result text. A
+	// timeout <= 0 uses the package default (DefaultExecuteSyncTimeout).
+	ExecuteSync(role, taskDescription string, timeout time.Duration) (string, error)
 }
 
 // ────────────────────────────────────────────────────────────
@@ -68,9 +82,14 @@ const maxEvalRetries = 2
 
 // submitSubtask sends a TaskNode to the Generator (lht-gen) for execution.
 // The task description includes MustHaves and Rubric for context.
+//
+// It uses ExecuteSync (P0-1) so the EXECUTING phase blocks until the subtask
+// reaches a terminal state and returns the real result text — this fixes the
+// fire-and-forget bug (E1/E2) where the engine advanced on a bare task ID
+// without the actual subtask result.
 func submitSubtask(client ExecutorClient, task *TaskNode) (string, error) {
 	taskDesc := buildTaskDescription(task)
-	result, err := client.SubmitTask("lht-gen", taskDesc)
+	result, err := client.ExecuteSync("lht-gen", taskDesc, DefaultExecuteSyncTimeout)
 	if err != nil {
 		return "", fmt.Errorf("submitSubtask %s: %w", task.TaskID, err)
 	}

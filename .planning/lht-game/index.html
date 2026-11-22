@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>星海远征 · 单机星际探索</title>
+  <link rel="stylesheet" href="game.css">
+</head>
+<body>
+  <div id="app">
+    <!-- 顶栏：标题 + 种子 + 开始 / 新游戏 -->
+    <header class="title-bar">
+      <h1>🌌 星海远征</h1>
+      <p class="subtitle">单机星际探索小游戏 · 打开即玩 · 零依赖</p>
+      <div class="seed-row">
+        <label for="seed-input">种子</label>
+        <input id="seed-input" type="text" placeholder="留空使用默认种子" spellcheck="false">
+        <button id="btn-start" type="button" class="btn btn-primary">🚀 开始远征</button>
+        <button id="btn-new" type="button" class="btn btn-warn">🔄 新游戏</button>
+      </div>
+    </header>
+
+    <!-- 主区 -->
+    <main class="game-root">
+      <!-- 左栏：状态 + 操作 + 升级 -->
+      <aside class="side-panel">
+        <section class="panel">
+          <h2 class="panel-title">📋 飞船状态</h2>
+          <div id="status-panel"></div>
+        </section>
+
+        <section class="panel">
+          <h2 class="panel-title">🛸 操作</h2>
+          <div class="action-row">
+            <button id="btn-launch" type="button" class="btn btn-primary">🚀 出发远征</button>
+            <button id="btn-return" type="button" class="btn btn-warn">🏠 返航结算</button>
+          </div>
+          <div id="point-panel" class="point-panel"></div>
+        </section>
+
+        <section class="panel">
+          <h2 class="panel-title">🔧 升级（5 项）</h2>
+          <div id="upgrade-list" class="upgrade-list"></div>
+        </section>
+      </aside>
+
+      <!-- 右栏：星图 + 日志 -->
+      <section class="main-panel">
+        <div class="panel">
+          <h2 class="panel-title"><span id="sector-title">星图未生成</span></h2>
+          <div id="star-map" class="star-map"></div>
+          <div class="map-legend">
+            <span class="legend-item type-resource">◆ 资源</span>
+            <span class="legend-item type-ruin">▲ 遗迹</span>
+            <span class="legend-item type-danger">! 危险</span>
+            <span class="legend-item type-empty">· 虚空</span>
+            <span class="legend-item star-home">🏠 母港</span>
+            <span class="legend-item legend-current">◎ 当前位置</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2 class="panel-title">📜 航行日志</h2>
+          <div id="log-list" class="log-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 底栏：存档工具 -->
+    <footer class="status-bar">
+      <span id="game-version">v0.3.0 · Phase 3</span>
+      <div class="save-row">
+        <button id="btn-save" type="button" class="btn btn-small">💾 存档</button>
+        <button id="btn-load" type="button" class="btn btn-small">📂 读档</button>
+        <button id="btn-export" type="button" class="btn btn-small">⬇ 导出</button>
+        <button id="btn-import" type="button" class="btn btn-small">⬆ 导入</button>
+        <span id="game-status">系统待命</span>
+      </div>
+    </footer>
+
+    <!-- Toast -->
+    <div id="toast" class="toast"></div>
+  </div>
+
+  <!-- 按顺序加载：样式 → 数据 → 逻辑 → UI 交互 -->
+  <script src="data.js"></script>
+  <script src="game.js"></script>
+  <script src="ui.js"></script>
+  <script>
+    // Phase 3：挂载 UI 并启动
+    (function () {
+      var app = new GameUI.GameApp();
+      app.init(document.getElementById('app'));
+      // 供调试/验收脚本访问
+      window.GameAppInstance = app;
+    })();
+  </script>
+</body>
+</html>

@@ -41,6 +41,10 @@ type mockEngine struct {
 	dispatchErr error
 	newGoalErr  error
 	replyErr    error
+
+	// goalState overrides the state returned by Goal(); empty = PLANNING.
+	goalState State
+	goalErr   error
 }
 
 func (m *mockEngine) NewGoal(title, scope, channel, chatID string) (*Goal, error) {
@@ -50,7 +54,7 @@ func (m *mockEngine) NewGoal(title, scope, channel, chatID string) (*Goal, error
 	if m.newGoalErr != nil {
 		return nil, m.newGoalErr
 	}
-	return &Goal{GoalID: "g-001", Description: title, State: StateGrounding}, nil
+	return &Goal{GoalID: "g-001", Description: title, State: StatePlanning}, nil
 }
 
 func (m *mockEngine) Dispatch(cmd string, args []string, reply UserReply) error {
@@ -65,6 +69,21 @@ func (m *mockEngine) Reply(gate, goalID, action, content string) error {
 		Gate: gate, GoalID: goalID, Action: action, Content: content,
 	})
 	return m.replyErr
+}
+
+func (m *mockEngine) List() []GoalSummary {
+	return nil
+}
+
+func (m *mockEngine) Goal(goalID string) (*Goal, error) {
+	if m.goalErr != nil {
+		return nil, m.goalErr
+	}
+	state := m.goalState
+	if state == "" {
+		state = StatePlanning
+	}
+	return &Goal{GoalID: goalID, Description: "test", State: state}, nil
 }
 
 // ────────────────────────────────────────────────────────────
@@ -95,6 +114,7 @@ func TestParseLhtCommandFullNames(t *testing.T) {
 		{"/lht artifacts g-001", "artifacts", 1},
 		{"/lht review g-001", "review", 1},
 		{"/lht history", "history", 0},
+		{"/lht reply g-001 some answer", "reply", 3},
 		{"/lht help", "help", 0},
 	}
 
@@ -141,6 +161,7 @@ func TestParseLhtCommandShortAliases(t *testing.T) {
 		{"/lht art g-001", "artifacts"},
 		{"/lht rev g-001", "review"},
 		{"/lht h", "history"},
+		{"/lht rp g-001 answer", "reply"},
 	}
 
 	for _, tt := range tests {
@@ -392,8 +413,8 @@ func TestHandlerNewGoal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Handle(new): %v", err)
 	}
-	if cmd != "new" {
-		t.Fatalf("Handle(new) returned cmd=%q", cmd)
+	if !strings.Contains(cmd, "g-001") || !strings.Contains(cmd, string(StatePlanning)) {
+		t.Fatalf("Handle(new) returned unexpected message: %q", cmd)
 	}
 	if len(eng.newGoalCalls) != 1 {
 		t.Fatalf("expected 1 NewGoal call, got %d", len(eng.newGoalCalls))
@@ -457,6 +478,7 @@ func TestReefLhtCLISubcommands(t *testing.T) {
 		"resume": "Resume task from checkpoint",
 		"wake":   "Wake and resume",
 		"gc":     "Garbage-collect",
+		"doctor": "Run a read-only health check",
 	}
 
 	found := make(map[string]bool)
@@ -542,7 +564,13 @@ func TestReefLhtCLIGc(t *testing.T) {
 func TestAllShortAliasesDispatchFullName(t *testing.T) {
 	for short, full := range aliasMap {
 		eng := &mockEngine{}
+		// P0-4 砍门后 reply 仅在 WAIT_APPROVAL（plan 门）可用。
+		if full == "reply" {
+			eng.goalState = StateWaitApproval
+		}
 		h := NewLhtHandler(eng)
+		// Wire a minimal doctor for the "doctor" command.
+		h.SetDoctor(NewDoctor(NewStore(t.TempDir())))
 
 		line := fmt.Sprintf("/lht %s g-001 extra info", short)
 		cmd, err := h.Handle(line, "telegram", "c1")
@@ -550,10 +578,6 @@ func TestAllShortAliasesDispatchFullName(t *testing.T) {
 			t.Errorf("%s: Handle error: %v", short, err)
 			continue
 		}
-		if cmd != full {
-			t.Errorf("%s: Handle returned cmd=%q, want %q", short, cmd, full)
-		}
-
 		if full == "new" {
 			if len(eng.newGoalCalls) != 1 {
 				t.Errorf("%s: NewGoal not called", short)
@@ -561,18 +585,17 @@ func TestAllShortAliasesDispatchFullName(t *testing.T) {
 			continue
 		}
 		if !stateChanging[full] {
-			// Read-only command — no dispatch expected.
+			// Read-only command — no dispatch, returns a descriptive message.
 			if len(eng.dispatchCalls) != 0 {
 				t.Errorf("%s: expected 0 dispatch calls for read-only cmd, got %d", short, len(eng.dispatchCalls))
 			}
+			if cmd == "" {
+				t.Errorf("%s: expected output for read-only cmd, got empty", short)
+			}
 			continue
 		}
-		if len(eng.dispatchCalls) != 1 {
-			t.Errorf("%s: expected 1 dispatch, got %d", short, len(eng.dispatchCalls))
-			continue
-		}
-		if eng.dispatchCalls[0].Cmd != full {
-			t.Errorf("%s: dispatched cmd=%q, want %q", short, eng.dispatchCalls[0].Cmd, full)
+		if cmd != full {
+			t.Errorf("%s: Handle returned cmd=%q, want %q", short, cmd, full)
 		}
 	}
 }
@@ -605,24 +628,155 @@ func TestLhtCommandWithExtraWhitespace(t *testing.T) {
 // ────────────────────────────────────────────────────────────
 
 func TestHandlerReadOnlyCommandsNoDispatch(t *testing.T) {
-	readOnly := []string{"list", "status", "plan", "budget", "logs", "artifacts", "review", "history", "insert", "help"}
+	readOnly := []string{"list", "plan", "budget", "logs", "artifacts", "review", "history", "insert", "help"}
+	// "status" is tested separately because it requires a goal ID.
 	for _, cmd := range readOnly {
 		t.Run(cmd, func(t *testing.T) {
 			eng := &mockEngine{}
 			h := NewLhtHandler(eng)
 			line := fmt.Sprintf("/lht %s g-001", cmd)
-			gotCmd, err := h.Handle(line, "telegram", "c1")
+			got, err := h.Handle(line, "telegram", "c1")
 			if err != nil {
 				t.Errorf("%s: unexpected error: %v", cmd, err)
 			}
-			if gotCmd != cmd {
-				t.Errorf("%s: Handle returned cmd=%q", cmd, gotCmd)
+			if got == "" {
+				t.Errorf("%s: expected output, got empty", cmd)
 			}
+			// Read-only commands must not dispatch.
 			if len(eng.dispatchCalls) != 0 {
 				t.Errorf("%s: expected 0 dispatch, got %d", cmd, len(eng.dispatchCalls))
 			}
 		})
 	}
+}
+
+func TestHandlerStatusGoalNotFound(t *testing.T) {
+	eng := &mockEngine{}
+	h := NewLhtHandler(eng)
+	_, err := h.Handle("/lht status g-999", "telegram", "c1")
+	// mockEngine.Goal always succeeds now; status works for any ID.
+	if err != nil {
+		t.Logf("status error (expected on real engine): %v", err)
+	}
+}
+
+func TestHandlerStatusNoArgs(t *testing.T) {
+	eng := &mockEngine{}
+	h := NewLhtHandler(eng)
+	_, err := h.Handle("/lht status", "telegram", "c1")
+	if err == nil {
+		t.Fatal("expected error for missing goal ID in status")
+	}
+}
+
+// ────────────────────────────────────────────────────────────
+// T3B.1.17b — /lht reply 命令
+// ────────────────────────────────────────────────────────────
+
+func TestHandlerReplyGate(t *testing.T) {
+	// P0-4: 砍门后唯一可回复门是 plan（WAIT_APPROVAL）。
+	eng := &mockEngine{goalState: StateWaitApproval}
+	h := NewLhtHandler(eng)
+
+	cmd, err := h.Handle("/lht reply g-001 范围是 A，优先级是 B", "telegram", "c1")
+	if err != nil {
+		t.Fatalf("Handle(reply): %v", err)
+	}
+	if !strings.Contains(cmd, "提交到 plan 门") {
+		t.Fatalf("Handle returned unexpected reply=%q", cmd)
+	}
+	if len(eng.replyCalls) != 1 {
+		t.Fatalf("expected 1 reply call, got %d", len(eng.replyCalls))
+	}
+	rc := eng.replyCalls[0]
+	if rc.Gate != "plan" {
+		t.Errorf("reply gate=%q, want %q", rc.Gate, "plan")
+	}
+	if rc.GoalID != "g-001" {
+		t.Errorf("reply goalID=%q, want %q", rc.GoalID, "g-001")
+	}
+	if rc.Action != "answer" {
+		t.Errorf("reply action=%q, want %q", rc.Action, "answer")
+	}
+	if rc.Content != "范围是 A，优先级是 B" {
+		t.Errorf("reply content=%q, want %q", rc.Content, "范围是 A，优先级是 B")
+	}
+}
+
+func TestHandlerReplyGateMapping(t *testing.T) {
+	// P0-4 砍门后：仅 WAIT_APPROVAL 是可回复门（plan）。
+	tests := []struct {
+		name     string
+		state    State
+		wantGate string
+	}{
+		{"wait-approval", StateWaitApproval, "plan"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eng := &mockEngine{goalState: tt.state}
+			h := NewLhtHandler(eng)
+			_, err := h.Handle("/lht reply g-001 ok", "telegram", "c1")
+			if err != nil {
+				t.Fatalf("Handle(reply): %v", err)
+			}
+			if len(eng.replyCalls) != 1 {
+				t.Fatalf("expected 1 reply call, got %d", len(eng.replyCalls))
+			}
+			if eng.replyCalls[0].Gate != tt.wantGate {
+				t.Errorf("reply gate=%q, want %q", eng.replyCalls[0].Gate, tt.wantGate)
+			}
+		})
+	}
+}
+
+func TestHandlerReplyIllegalState(t *testing.T) {
+	// P0-4: 非 WAIT_APPROVAL 状态 reply 应报错（GROUNDING/FINAL_APPROVAL 门已删除）。
+	eng := &mockEngine{goalState: StateExecuting}
+	h := NewLhtHandler(eng)
+	_, err := h.Handle("/lht reply g-001 ok", "telegram", "c1")
+	if err == nil {
+		t.Fatal("expected error for reply in non-gate state")
+	}
+}
+
+func TestHandlerReplyErrors(t *testing.T) {
+	t.Run("missing args", func(t *testing.T) {
+		eng := &mockEngine{}
+		h := NewLhtHandler(eng)
+		_, err := h.Handle("/lht reply g-001", "telegram", "c1")
+		if err == nil {
+			t.Fatal("expected error for missing content")
+		}
+		if len(eng.replyCalls) != 0 {
+			t.Fatalf("expected 0 reply calls, got %d", len(eng.replyCalls))
+		}
+	})
+
+	t.Run("not in a reply gate", func(t *testing.T) {
+		eng := &mockEngine{goalState: StateExecuting}
+		h := NewLhtHandler(eng)
+		_, err := h.Handle("/lht reply g-001 something", "telegram", "c1")
+		if err == nil {
+			t.Fatal("expected error when task not awaiting a reply")
+		}
+		if len(eng.replyCalls) != 0 {
+			t.Fatalf("expected 0 reply calls, got %d", len(eng.replyCalls))
+		}
+	})
+
+	t.Run("goal lookup error", func(t *testing.T) {
+		eng := &mockEngine{goalErr: fmt.Errorf("load failed")}
+		h := NewLhtHandler(eng)
+		_, err := h.Handle("/lht reply g-999 hello", "telegram", "c1")
+		if err == nil {
+			t.Fatal("expected error from Goal lookup")
+		}
+		if len(eng.replyCalls) != 0 {
+			t.Fatalf("expected 0 reply calls, got %d", len(eng.replyCalls))
+		}
+	})
 }
 
 // ────────────────────────────────────────────────────────────

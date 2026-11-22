@@ -31,6 +31,9 @@ updated: 2026-07-20
 - **[P0]** **客户端自动启停** — 根据任务需求动态 spawn/kill reef client 进程
 - **[P0]** **自愈恢复** — 任务失败自动重试（排除失败 client），client 断开自动新建
 - **[P0]** **自动/手动执行** — `/auto run` 自动循环、`/auto step` 手动单步
+- **[P0]** **执行结果回传** — 队列任务执行完成后必须把结果投递回原用户会话（审查修正 Bug 4/5）
+- **[P0]** **模式持久化双写** — `/auto mode` 切换必须同时写 modeStore 与 orchestrator（审查修正 Bug 1/2）
+- **[P0]** **周期自动驱动** — 进入 auto/manual 模式后由后台 ticker 自动轮询队列，无需手动 `/auto step`（审查修正 Bug 6）
 - **[P1]** **扩缩容** — 根据队列深度自动增加/减少空闲 client
 - **[P1]** **长时任务守护** — 长任务专用 PersistentClient + 30s 心跳监控
 - **[P1]** **CLI 统一入口** — `/auto` 命令家族控制一切
@@ -72,6 +75,17 @@ HermesMode 控制该 AgentLoop 实例的能力集（全/协/执→决定可用�
 两者正交：HermesMode=coordinator + ConversationMode=auto 意味着
 "以 coordinator 能力集运行自动模式"
 ```
+
+> **审查修正 (P2-5)**: 上表交互规则只覆盖了 Chat/Hermes。补充 Manual/Auto 模式
+> 下的 HermesMode 行为约定：
+>
+> - **在 ModeManual / ModeAuto 下，HermesMode 不影响调度行为**——Orchestrator
+>   接管全部队列调度与任务执行（PollQueue → ProcessQueue → ProcessFunc），
+>   消息**不再进入 Hermes 6 阶段工作流**（不经过 hermesOrch.ProcessMessage）。
+> - HermesMode 仍决定该 AgentLoop 实例的能力集（full/coordinator/executor），
+>   即"以何种能力运行队列任务"，但不改变"走队列"这一行为。
+> - 从 ModeManual/ModeAuto 切回 ModeHermes 时，恢复 hermesOrch 接管
+>   （队列保留不丢失，见 spec S9 规则 2）。
 
 ## 3. 方案概要                           │
 │                     (服务端级，对接 Scheduler)                        │
@@ -243,3 +257,38 @@ for {
 - SIGTERM → 2s grace period → SIGKILL 确保子进程不会变成僵尸
 - `ManagedState` 状态机防止重复 spawn/kill
 - 子进程 stdout/stderr 重定向到独立日志，避免污染父进程日志
+
+## 9. 审查修订记录（2026-07-30）
+
+本节记录根据 `auto-loop-bug-review.md`（审查 7 个 Bug）对本提案的修订，
+确保 Auto Loop 模式执行链路端到端完整。
+
+### 9.1 修订背景
+审查发现实现存在**三层断裂**，导致 "/auto mode auto 后只回复 Task queued 然后没有反应"：
+1. **模式存储断裂**：`modeStore.GetMode()` 不识别 "auto"/"manual"（Bug 1），`SetAutoMode` 不持久化（Bug 2）
+2. **模式切换断裂**：`handleConversationModeSwitch` 缺少 auto/manual 分支（Bug 3），`HandleModeSwitch` 死代码（Bug 7）
+3. **执行反馈断裂**：`ProcessQueue` 丢弃 LLM 返回值（Bug 4），入队不回复（Bug 5），ticker 无周期驱动（Bug 6）
+
+### 9.2 修订要点
+
+> **审查修正 (P0-4/P1-5)**: 原修订表引用了不存在的章节（design §6.1）。
+> 下表章节引用已修正为实际存在的章节：design.md 的 §3.1（Orchestrator 结构/方法）、
+> §4（Run 修改）、§4.1（模式切换路径）、§6（Runtime 扩展）、§7（初始化与 wiring）；
+> spec.md 的 S12.x 为审查修正规格。
+
+| Bug | 修订位置 | 修订内容 |
+|-----|---------|---------|
+| Bug 1 | spec S12.1 | modeStore.GetMode 支持 "auto"/"manual"（实现位于 mode_store.go，design 不重复代码） |
+| Bug 2 | design §6.1 + spec S3/S12.2 | SetAutoMode 双写（modeStore + orchestrator） |
+| Bug 3 | design §4.1 + spec S12.3 | handleConversationModeSwitch 增加 Auto/Manual 分支 |
+| Bug 4 | design §3.1 + spec S12.4 | ProcessQueue 接收 result/err → history + OnResult 回传（含 WithTaskContext，见 P0-2） |
+| Bug 5 | design §4 + spec S12.5 | 入队后立即回复确认 |
+| Bug 6 | design §3.1 + spec S12.6 | 新增 Start() 启动周期 ticker goroutine |
+| Bug 7 | design §4.1 + spec S12.7 | HandleModeSwitch 复用为统一回复文本来源 |
+| S12.8 | design §3.1/§7 + spec S12.8 | 队列任务携带 channel/chatID，ProcessFunc 从 context 读取真实渠道，结果投递回原会话 |
+
+### 9.3 结果投递修正（"channel cli not found"）
+审查后续测试发现：`ProcessFunc` 若硬编码渠道 `("cli", "auto")`，从 feishu 等真实渠道
+提交的任务执行完成后结果投递会失败（`channel cli not found`）。修订要求：
+`EnqueueMessage(channel, chatID, content)` 记录真实渠道，`ProcessFunc` 通过 context
+（`WithTaskContext`）携带渠道信息，`OnResult` 投递回真实渠道。

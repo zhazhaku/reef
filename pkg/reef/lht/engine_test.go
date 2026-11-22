@@ -1,6 +1,7 @@
 package lht
 
 import (
+	"context"
 	"os"
 	"strings"
 	"sync"
@@ -84,9 +85,9 @@ func TestEngineNewEngineInit(t *testing.T) {
 	}
 }
 
-// ===================== T3A.1.2: NewGoal creates task in GROUNDING =====================
+// ===================== T3A.1.2: NewGoal creates task in PLANNING =====================
 
-func TestEngineNewGoalCreatesGrounding(t *testing.T) {
+func TestEngineNewGoalCreatesPlanning(t *testing.T) {
 	store := tempStore(t)
 	notifier := &mockNotifier{}
 	cfg := Config{
@@ -110,8 +111,9 @@ func TestEngineNewGoalCreatesGrounding(t *testing.T) {
 	if g.GoalID == "" {
 		t.Error("GoalID is empty")
 	}
-	if g.State != StateGrounding {
-		t.Errorf("initial state = %s, want %s", g.State, StateGrounding)
+	// P0-4: GROUNDING removed — NewGoal starts directly in PLANNING.
+	if g.State != StatePlanning {
+		t.Errorf("initial state = %s, want %s", g.State, StatePlanning)
 	}
 	if g.Description != "test scope of work" {
 		t.Errorf("Description = %s, want 'test scope of work'", g.Description)
@@ -122,8 +124,8 @@ func TestEngineNewGoalCreatesGrounding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadState: %v", err)
 	}
-	if loaded.State != StateGrounding {
-		t.Errorf("persisted state = %s, want %s", loaded.State, StateGrounding)
+	if loaded.State != StatePlanning {
+		t.Errorf("persisted state = %s, want %s", loaded.State, StatePlanning)
 	}
 }
 
@@ -149,30 +151,8 @@ func TestEngineFullLifecycleHappyPath(t *testing.T) {
 	}
 	goalID := g.GoalID
 
-	// Step 1: GROUNDING → answer ground questions → PLANNING
-	// The engine should ask grounding questions (via notifier or reply channel).
-	// We simulate user answering via Reply("ground", goalID, "answer", "...")
-	// The goroutine must get past GROUNDING to PLANNING.
-
-	// Give the goroutine a moment to enter GROUNDING loop
-	if !waitForState(t, store, goalID, StateGrounding, 5*time.Second) {
-		t.Fatal("task did not reach GROUNDING")
-	}
-
-	// Answer all 4 grounding questions
-	for i := 0; i < 4; i++ {
-		err = e.Reply("ground", goalID, "answer", "mock answer for q"+string(rune('0'+i+1)))
-		if err != nil {
-			t.Fatalf("Reply ground #%d: %v", i, err)
-		}
-	}
-
-	// After all questions answered, should move to PLANNING
-	if !waitForState(t, store, goalID, StatePlanning, 5*time.Second) {
-		t.Fatal("task did not reach PLANNING after grounding")
-	}
-
-	// PLANNING should auto-complete and move to WAIT_APPROVAL
+	// Step 1: NewGoal → PLANNING (P0-4: GROUNDING removed, no 4-question gate).
+	// The goroutine plans automatically and reaches WAIT_APPROVAL.
 	if !waitForState(t, store, goalID, StateWaitApproval, 10*time.Second) {
 		t.Fatal("task did not reach WAIT_APPROVAL after planning")
 	}
@@ -187,29 +167,10 @@ func TestEngineFullLifecycleHappyPath(t *testing.T) {
 		t.Fatal("task did not reach EXECUTING after approval")
 	}
 
-	// Step 3: EXECUTING → EVALUATING (engine auto-advances)
-	if !waitForState(t, store, goalID, StateEvaluating, 10*time.Second) {
-		t.Fatal("task did not reach EVALUATING after executing")
-	}
-
-	// Step 4: EVALUATING → REVIEWING (mock PASS)
-	if !waitForState(t, store, goalID, StateReviewing, 10*time.Second) {
-		t.Fatal("task did not reach REVIEWING after evaluating")
-	}
-
-	// Step 5: REVIEWING → FINAL_APPROVAL
-	if !waitForState(t, store, goalID, StateFinalApproval, 10*time.Second) {
-		t.Fatal("task did not reach FINAL_APPROVAL after reviewing")
-	}
-
-	// Step 6: FINAL_APPROVAL → approve → COMPLETED
-	err = e.Reply("final", goalID, "approve", "ship it")
-	if err != nil {
-		t.Fatalf("Reply final approve: %v", err)
-	}
-
-	if !waitForState(t, store, goalID, StateCompleted, 5*time.Second) {
-		t.Fatal("task did not reach COMPLETED after final approval")
+	// Step 3: EXECUTING → COMPLETED directly (P0-2/P0-3: EVALUATING, REVIEWING
+	// and FINAL_APPROVAL gates removed — in-engine verification passes).
+	if !waitForState(t, store, goalID, StateCompleted, 10*time.Second) {
+		t.Fatal("task did not reach COMPLETED after executing")
 	}
 
 	// Verify COMPLETED is terminal
@@ -236,19 +197,7 @@ func TestEngineWaitApprovalBlocksExecution(t *testing.T) {
 
 	g, _ := e.NewGoal("test block", "code", "telegram", "chat-2")
 
-	// Wait for task goroutine to enter GROUNDING loop before sending replies.
-	if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-		t.Fatal("task did not reach GROUNDING")
-	}
-
-	// Answer grounding questions
-	for i := 0; i < 4; i++ {
-		if err := e.Reply("ground", g.GoalID, "answer", "ok"); err != nil {
-			t.Fatalf("Reply ground #%d: %v", i, err)
-		}
-	}
-
-	// Wait for WAIT_APPROVAL
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
 	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
 		t.Fatal("task did not reach WAIT_APPROVAL")
 	}
@@ -280,22 +229,7 @@ func TestEngineRejectReturnsToPlanning(t *testing.T) {
 
 	g, _ := e.NewGoal("reject test", "code", "telegram", "chat-3")
 
-	// Wait for GROUNDING before answering.
-	if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-		t.Fatal("task did not reach GROUNDING")
-	}
-
-	// Small delay to ensure goroutine is inside doGrounding() select loop.
-	time.Sleep(100 * time.Millisecond)
-
-	// Answer grounding
-	for i := 0; i < 4; i++ {
-		if err := e.Reply("ground", g.GoalID, "answer", "ok"); err != nil {
-			t.Fatalf("Reply ground #%d: %v", i, err)
-		}
-	}
-
-	// Wait for WAIT_APPROVAL
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
 	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
 		t.Fatal("task did not reach WAIT_APPROVAL")
 	}
@@ -334,17 +268,9 @@ func TestEnginePersistOnEachTransition(t *testing.T) {
 
 	g, _ := e.NewGoal("persist test", "code", "telegram", "chat-4")
 
-	// GROUNDING persisted
-	if !waitForPersistedState(t, store, g.GoalID, StateGrounding, 3*time.Second) {
-		t.Fatal("GROUNDING not persisted")
-	}
-
-	// Answer grounding → PLANNING persisted
-	for i := 0; i < 4; i++ {
-		e.Reply("ground", g.GoalID, "answer", "ok")
-	}
-	if !waitForPersistedState(t, store, g.GoalID, StatePlanning, 10*time.Second) {
-		t.Fatal("PLANNING not persisted after grounding")
+	// P0-4: NewGoal → PLANNING persisted (no GROUNDING gate).
+	if !waitForPersistedState(t, store, g.GoalID, StatePlanning, 5*time.Second) {
+		t.Fatal("PLANNING not persisted after NewGoal")
 	}
 
 	// PLANNING → WAIT_APPROVAL persisted
@@ -395,23 +321,20 @@ func TestEngineGateReplyGrounding(t *testing.T) {
 
 	g, _ := e.NewGoal("gate test", "code", "telegram", "chat-5")
 
-	// Wait for goroutine to enter GROUNDING loop.
-	if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-		t.Fatal("task did not reach GROUNDING")
+	// P0-4: GROUNDING state is removed — the task must NOT enter GROUNDING.
+	// It plans automatically and reaches WAIT_APPROVAL directly.
+	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
+		t.Fatal("task did not reach WAIT_APPROVAL (should skip GROUNDING)")
 	}
 
-	// GROUNDING gate should accept any non-empty reply (even unknown actions).
-	err := e.Reply("ground", g.GoalID, "invalid_action", "blah")
-	if err != nil {
-		t.Fatalf("Reply with unknown action: %v (ground gate should accept any non-empty reply)", err)
+	// P0-4 砍门: the "ground" gate no longer exists — replies must be rejected.
+	if err := e.Reply("ground", g.GoalID, "answer", "ok"); err == nil {
+		t.Fatal("expected error for removed ground gate")
 	}
 
-	// Answer remaining questions to move forward
-	for i := 0; i < 3; i++ {
-		e.Reply("ground", g.GoalID, "answer", "ok")
-	}
-	if !waitForState(t, store, g.GoalID, StatePlanning, 10*time.Second) {
-		t.Fatal("task did not move past grounding")
+	// Flow still proceeds normally.
+	if !waitForState(t, store, g.GoalID, StateWaitApproval, 3*time.Second) {
+		t.Fatal("task moved unexpectedly after ground-gate rejection")
 	}
 }
 
@@ -431,13 +354,7 @@ func TestEngineGateReplyWaitApproval(t *testing.T) {
 
 	g, _ := e.NewGoal("plan gate test", "code", "telegram", "chat-6")
 
-    // Wait for GROUNDING loop to start before sending answers.
-    if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-    	t.Fatal("task did not reach GROUNDING")
-    }
-	for i := 0; i < 4; i++ {
-		e.Reply("ground", g.GoalID, "answer", "ok")
-	}
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
 	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
 		t.Fatal("task did not reach WAIT_APPROVAL")
 	}
@@ -469,16 +386,8 @@ func TestEnginePausedStopToAborted(t *testing.T) {
 	t.Cleanup(func() { e.Shutdown() })
 
 	g, _ := e.NewGoal("pause test", "code", "telegram", "chat-7")
-	// Answer grounding to get past it
 
-    // Wait for GROUNDING loop to start before sending answers.
-    if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-    	t.Fatal("task did not reach GROUNDING")
-    }
-	for i := 0; i < 4; i++ {
-		e.Reply("ground", g.GoalID, "answer", "ok")
-	}
-	// Wait to be in WAIT_APPROVAL (stable gate)
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
 	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
 		t.Fatal("task did not reach WAIT_APPROVAL")
 	}
@@ -517,16 +426,8 @@ func TestEngineEscalatedStopToAborted(t *testing.T) {
 	t.Cleanup(func() { e.Shutdown() })
 
 	g, _ := e.NewGoal("escalate test", "code", "telegram", "chat-8")
-	// Answer grounding
 
-    // Wait for GROUNDING loop to start before sending answers.
-    if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-    	t.Fatal("task did not reach GROUNDING")
-    }
-	for i := 0; i < 4; i++ {
-		e.Reply("ground", g.GoalID, "answer", "ok")
-	}
-	// Wait for WAIT_APPROVAL (stable gate) before escalating
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
 	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
 		t.Fatal("task did not reach WAIT_APPROVAL")
 	}
@@ -608,30 +509,24 @@ func TestEngineReplyChannelBuffered3(t *testing.T) {
 
 	g, _ := e.NewGoal("buffer test", "code", "telegram", "chat-9")
 
+	// P0-4: GROUNDING removed — the plan gate (WAIT_APPROVAL) keeps a buffered
+	// channel (size 3), so rapid plan replies must not block.
+	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
+		t.Fatal("task did not reach WAIT_APPROVAL")
+	}
+
 	// P1-06: Send 3 replies rapidly — must not block (channel buffered=3).
-	// We send these before the goroutine enters doGrounding to stress-test the buffer.
 	for i := 0; i < 3; i++ {
-		err := e.Reply("ground", g.GoalID, "answer", "rapid reply")
+		err := e.Reply("plan", g.GoalID, "approve", "rapid reply")
 		if err != nil {
 			t.Fatalf("Reply #%d blocked: %v (buffer should be 3)", i, err)
 		}
 	}
 
-	// Wait for goroutine to enter GROUNDING and start consuming.
-	if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-		t.Fatal("task did not reach GROUNDING")
-	}
-
-	// Small delay to let goroutine consume some replies from the buffer.
-	time.Sleep(150 * time.Millisecond)
-
-	// Send 4th answer — goroutine should consume all 4 and advance to PLANNING.
-	if err := e.Reply("ground", g.GoalID, "answer", "fourth reply"); err != nil {
-		t.Fatalf("Reply 4th: %v", err)
-	}
-
-	if !waitForState(t, store, g.GoalID, StatePlanning, 10*time.Second) {
-		t.Fatal("task did not reach PLANNING after buffered replies")
+	// The first approve transitions to EXECUTING; extra buffered replies are
+	// harmless. The task should complete without a gate (P0-2/P0-3).
+	if !waitForState(t, store, g.GoalID, StateCompleted, 10*time.Second) {
+		t.Fatal("task did not reach COMPLETED after plan approve")
 	}
 }
 
@@ -653,15 +548,7 @@ func TestEnginePausedResumeToPreviousState(t *testing.T) {
 
 	g, _ := e.NewGoal("resume test", "code", "telegram", "chat-10")
 
-    // Wait for GROUNDING loop to start before sending answers.
-    if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-    	t.Fatal("task did not reach GROUNDING")
-    }
-	for i := 0; i < 4; i++ {
-		e.Reply("ground", g.GoalID, "answer", "ok")
-	}
-
-	// Wait for WAIT_APPROVAL (a stable gate that blocks, ensuring no auto-advance).
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
 	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
 		t.Fatal("task did not reach WAIT_APPROVAL")
 	}
@@ -715,15 +602,9 @@ func TestEngineEscalatedResume(t *testing.T) {
 
 	g, _ := e.NewGoal("escalated resume test", "code", "telegram", "chat-11")
 
-    // Wait for GROUNDING loop to start before sending answers.
-    if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-    	t.Fatal("task did not reach GROUNDING")
-    }
-	for i := 0; i < 4; i++ {
-		e.Reply("ground", g.GoalID, "answer", "ok")
-	}
-	if !waitForState(t, store, g.GoalID, StatePlanning, 10*time.Second) {
-		t.Fatal("task did not reach PLANNING")
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
+	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
+		t.Fatal("task did not reach WAIT_APPROVAL")
 	}
 
 	// Escalate
@@ -778,15 +659,15 @@ func TestEngineReplyNonExistentGoal(t *testing.T) {
 		MaxFinalRejectRounds:   3,
 	}, store, notifier)
 
-	err := e.Reply("ground", "nonexistent-id", "answer", "hello")
+	err := e.Reply("plan", "nonexistent-id", "answer", "hello")
 	if err == nil {
 		t.Error("expected error for non-existent goal")
 	}
 }
 
-// ===================== T3A.1.16: Final approval reject =====================
+// ===================== T3A.1.16: Final approval removed =====================
 
-func TestEngineFinalApprovalReject(t *testing.T) {
+func TestEngineFinalApprovalRemoved(t *testing.T) {
 	store := tempStore(t)
 	notifier := &mockNotifier{}
 	cfg := Config{
@@ -800,32 +681,27 @@ func TestEngineFinalApprovalReject(t *testing.T) {
 	e := NewEngine(cfg, store, notifier)
 	t.Cleanup(func() { e.Shutdown() })
 
-	g, _ := e.NewGoal("final reject test", "code", "telegram", "chat-12")
+	g, _ := e.NewGoal("final removed test", "code", "telegram", "chat-12")
 
-    // Wait for GROUNDING loop to start before sending answers.
-    if !waitForState(t, store, g.GoalID, StateGrounding, 5*time.Second) {
-    	t.Fatal("task did not reach GROUNDING")
-    }
-	for i := 0; i < 4; i++ {
-		e.Reply("ground", g.GoalID, "answer", "ok")
-	}
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
 	if !waitForState(t, store, g.GoalID, StateWaitApproval, 15*time.Second) {
 		t.Fatal("task did not reach WAIT_APPROVAL")
 	}
 
-	// Approve plan
+	// Approve plan → EXECUTING → COMPLETED (P0-2/P0-3: FINAL_APPROVAL removed).
 	e.Reply("plan", g.GoalID, "approve", "ok")
-	if !waitForState(t, store, g.GoalID, StateFinalApproval, 30*time.Second) {
-		t.Fatal("task did not reach FINAL_APPROVAL")
+	if !waitForState(t, store, g.GoalID, StateCompleted, 30*time.Second) {
+		t.Fatal("task did not reach COMPLETED after plan approval (should skip FINAL_APPROVAL)")
 	}
 
-	// Reject at final → go back to EXECUTING
-	err := e.Reply("final", g.GoalID, "reject", "needs changes")
-	if err != nil {
-		t.Fatalf("Reply final reject: %v", err)
+	// P0-4 砍门: the "final" gate no longer exists — replies must be rejected
+	// and must never move a completed task.
+	if err := e.Reply("final", g.GoalID, "reject", "needs changes"); err == nil {
+		t.Fatal("expected error for removed final gate")
 	}
-	if !waitForState(t, store, g.GoalID, StateExecuting, 5*time.Second) {
-		t.Fatal("task did not return to EXECUTING after final reject")
+	loaded, _ := store.LoadState(g.GoalID)
+	if loaded.State != StateCompleted {
+		t.Fatalf("task moved to %s after final-gate rejection, want COMPLETED", loaded.State)
 	}
 }
 
@@ -848,15 +724,7 @@ func TestEngineInsertInWaitApproval(t *testing.T) {
 
 	g, _ := e.NewGoal("insert test", "code", "telegram", "chat-ins")
 
-	// Answer grounding to advance to PLANNING → WAIT_APPROVAL.
-	// doGrounding generates 4 questions; answer each with gaps to avoid
-	// filling the buffered channel.
-	for i := 0; i < 4; i++ {
-		if err := e.Reply("ground", g.GoalID, "answer", "all clear"); err != nil {
-			t.Fatalf("reply ground #%d: %v", i, err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	// P0-4: NewGoal → PLANNING → WAIT_APPROVAL directly (no GROUNDING gate).
 	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
 		t.Fatal("did not reach WAIT_APPROVAL")
 	}
@@ -906,10 +774,10 @@ func TestEngineInsertInWaitApproval(t *testing.T) {
 		t.Error("expected insert notification after insert")
 	}
 
-	// Task should still be able to proceed normally.
+	// Task should still be able to proceed normally (P0-2/P0-3: no FINAL_APPROVAL).
 	e.Reply("plan", g.GoalID, "approve", "ok")
-	if !waitForState(t, store, g.GoalID, StateFinalApproval, 10*time.Second) {
-		t.Fatal("did not proceed after insert+approve")
+	if !waitForState(t, store, g.GoalID, StateCompleted, 10*time.Second) {
+		t.Fatal("did not complete after insert+approve")
 	}
 }
 
@@ -925,28 +793,22 @@ func TestEngineGroundingRoundsExhaustion(t *testing.T) {
 
 	g, _ := e.NewGoal("grounding rounds test", "code", "telegram", "chat-gr")
 
-	// Answer 4 questions for round 1 — since MaxGroundingRounds=1, this triggers escalation.
+	// P0-4: GROUNDING state was removed. NewGoal → PLANNING → WAIT_APPROVAL
+	// directly, and ground replies must NOT trigger any grounding escalation.
+	if !waitForState(t, store, g.GoalID, StateWaitApproval, 10*time.Second) {
+		t.Fatal("task did not reach WAIT_APPROVAL")
+	}
+
+	// Ground gate was removed (P0-4) — replies are rejected and must not
+	// trigger any escalation.
 	for i := 0; i < 4; i++ {
-		if err := e.Reply("ground", g.GoalID, "answer", "answer"); err != nil {
-			t.Fatalf("reply ground #%d: %v", i, err)
-		}
-		time.Sleep(50 * time.Millisecond)
+		_ = e.Reply("ground", g.GoalID, "answer", "answer")
 	}
+	time.Sleep(200 * time.Millisecond)
 
-	if !waitForState(t, store, g.GoalID, StateEscalated, 10*time.Second) {
-		t.Fatal("did not reach ESCALATED after grounding rounds exhausted")
-	}
-
-	// Verify escalation notification mentions grounding.
-	found := false
-	for _, m := range notifier.allMsgs() {
-		if strings.Contains(m, "问答轮次已达上限") {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Errorf("expected grounding escalation notification, got: %v", notifier.allMsgs())
+	loaded, _ := store.LoadState(g.GoalID)
+	if loaded.State == StateEscalated {
+		t.Fatal("grounding replies should no longer escalate (GROUNDING removed)")
 	}
 }
 
@@ -984,7 +846,7 @@ func TestEngineShutdown(t *testing.T) {
 	}
 
 	// Try a reply — should fail gracefully.
-	err = e.Reply("ground", g.GoalID, "answer", "test")
+	err = e.Reply("plan", g.GoalID, "answer", "test")
 	if err != nil {
 		t.Logf("reply after shutdown error (expected): %v", err)
 	}
@@ -997,4 +859,459 @@ func TestEngineShutdown(t *testing.T) {
 		t.Fatalf("NewGoal after shutdown: %v", err)
 	}
 	_ = g2
+}
+
+// ===================== P0-01/P0-02/P0-04: Real executor + anti-stall =====================
+
+// recordingExecutor is a mock ExecutorClient that records role/task pairs and
+// returns configurable per-role outputs for tests.
+type recordingExecutor struct {
+	mu      sync.Mutex
+	calls   []execCall
+	out     string
+	err     error
+	perRole map[string]string // role → output
+}
+
+type execCall struct {
+	role string
+	task string
+}
+
+func (m *recordingExecutor) SubmitTask(role, task string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, execCall{role: role, task: task})
+	if m.err != nil {
+		return "", m.err
+	}
+	if out, ok := m.perRole[role]; ok {
+		return out, nil
+	}
+	return m.out, nil
+}
+
+// ExecuteSync is part of the ExecutorClient contract. This mock records the
+// call like SubmitTask and returns the configured output immediately (the
+// engine does not yet route through ExecuteSync, so behavior stays identical).
+func (m *recordingExecutor) ExecuteSync(role, task string, timeout time.Duration) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, execCall{role: role, task: task})
+	if m.err != nil {
+		return "", m.err
+	}
+	if out, ok := m.perRole[role]; ok {
+		return out, nil
+	}
+	return m.out, nil
+}
+
+func (m *recordingExecutor) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.calls)
+}
+
+func (m *recordingExecutor) roles() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.calls))
+	for i, c := range m.calls {
+		out[i] = c.role
+	}
+	return out
+}
+
+// newEngineTestTask builds a Task wired to the engine for direct handler testing.
+func newEngineTestTask(e *Engine, goal *Goal, plan *Plan, budget *Budget) *Task {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Task{
+		engine:   e,
+		goal:     goal,
+		plan:     plan,
+		budget:   budget,
+		planCh:   make(chan gateReply, 3),
+		cmdCh:    make(chan string, 3),
+		channel:  "test-ch",
+		chatID:   "test-cid",
+		ctx:      ctx,
+		cancel:   cancel,
+	}
+}
+
+// TestEngineDoExecutingWithExecutor verifies that a wired executor is called
+// once per TaskNode with role "lht-gen", and that a completion notification
+// is emitted.
+func TestEngineDoExecutingWithExecutor(t *testing.T) {
+	store := tempStore(t)
+	notifier := &mockNotifier{}
+	e := NewEngine(DefaultConfig(), store, notifier)
+	t.Cleanup(func() { e.Shutdown() })
+
+	mock := &recordingExecutor{out: "executed-ok"}
+	e.SetExecutor(mock)
+
+	goal := &Goal{
+		GoalID:      "g-exec",
+		Description: "exec test",
+		State:       StateExecuting,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	plan := &Plan{
+		GoalID:      "g-exec",
+		PlanVersion: "1",
+		Tasks: []TaskNode{
+			{TaskID: "t1", Description: "task one", MustHaves: []string{"mh-1"}},
+			{TaskID: "t2", Description: "task two", MustHaves: []string{"mh-2"}},
+		},
+	}
+	task := newEngineTestTask(e, goal, plan, &Budget{GoalID: "g-exec", MaxRounds: 3})
+	t.Cleanup(task.cancel)
+
+	task.doExecuting()
+
+	if got := mock.callCount(); got != 2 {
+		t.Fatalf("SubmitTask calls = %d, want 2", got)
+	}
+	for _, r := range mock.roles() {
+		if r != "lht-gen" {
+			t.Errorf("executor role = %q, want lht-gen", r)
+		}
+	}
+	msgs := notifier.allMsgs()
+	if len(msgs) != 1 {
+		t.Fatalf("notifier messages = %d, want 1", len(msgs))
+	}
+	if !strings.Contains(msgs[0], "2") {
+		t.Errorf("completion message = %q, want it to mention 2 executed subtasks", msgs[0])
+	}
+	// Per-node execution logs should be written.
+	if _, err := store.ReadLogEntry("g-exec", "t1_executing.log"); err != nil {
+		t.Errorf("expected t1 execution log: %v", err)
+	}
+	if _, err := store.ReadLogEntry("g-exec", "t2_executing.log"); err != nil {
+		t.Errorf("expected t2 execution log: %v", err)
+	}
+}
+
+// TestEngineDoExecutingWithoutExecutor verifies backward compatibility: with a
+// nil executor, doExecuting falls back to the simulated behavior and still
+// notifies completion.
+func TestEngineDoExecutingWithoutExecutor(t *testing.T) {
+	store := tempStore(t)
+	notifier := &mockNotifier{}
+	e := NewEngine(DefaultConfig(), store, notifier)
+	t.Cleanup(func() { e.Shutdown() })
+
+	goal := &Goal{
+		GoalID:      "g-exec-sim",
+		Description: "sim exec",
+		State:       StateExecuting,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	plan := &Plan{GoalID: "g-exec-sim", PlanVersion: "1", Tasks: []TaskNode{
+		{TaskID: "t1", Description: "task one"},
+	}}
+	task := newEngineTestTask(e, goal, plan, &Budget{GoalID: "g-exec-sim", MaxRounds: 3})
+	t.Cleanup(task.cancel)
+
+	task.doExecuting()
+
+	msgs := notifier.allMsgs()
+	if len(msgs) != 1 {
+		t.Fatalf("notifier messages = %d, want 1 (fallback notification)", len(msgs))
+	}
+}
+
+// TestEngineDoExecutingLogsResultFromExecuteSync verifies that the result text
+// returned by ExecuteSync (the P0-1 sync path) is written into the per-node
+// EXECUTING log as a PASS entry with the real result detail.
+func TestEngineDoExecutingLogsResultFromExecuteSync(t *testing.T) {
+	store := tempStore(t)
+	notifier := &mockNotifier{}
+	e := NewEngine(DefaultConfig(), store, notifier)
+	t.Cleanup(func() { e.Shutdown() })
+
+	mock := &recordingExecutor{out: "sync-result-xyz: 完成"}
+	e.SetExecutor(mock)
+
+	goal := &Goal{
+		GoalID:      "g-sync-result",
+		Description: "sync result test",
+		State:       StateExecuting,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	plan := &Plan{GoalID: "g-sync-result", PlanVersion: "1", Tasks: []TaskNode{
+		{TaskID: "t1", Description: "task one", MustHaves: []string{"mh-1"}},
+	}}
+	task := newEngineTestTask(e, goal, plan, &Budget{GoalID: "g-sync-result", MaxRounds: 3})
+	t.Cleanup(task.cancel)
+
+	task.doExecuting()
+
+	entry, err := store.ReadLogEntry("g-sync-result", "t1_executing.log")
+	if err != nil {
+		t.Fatalf("expected t1 execution log: %v", err)
+	}
+	text := string(entry)
+	if !strings.Contains(text, `"PASS"`) {
+		t.Errorf("execution log missing PASS status: %s", text)
+	}
+	if !strings.Contains(text, "sync-result-xyz") {
+		t.Errorf("execution log missing ExecuteSync result detail: %s", text)
+	}
+}
+
+// TestEngineDoExecutingErrorContinues verifies that when ExecuteSync returns an
+// error, the node is recorded as FAIL, the engine does not panic, and the
+// remaining TaskNodes are still executed (task continues).
+func TestEngineDoExecutingErrorContinues(t *testing.T) {
+	store := tempStore(t)
+	notifier := &mockNotifier{}
+	e := NewEngine(DefaultConfig(), store, notifier)
+	t.Cleanup(func() { e.Shutdown() })
+
+	mock := &recordingExecutor{err: &testError{"sync execution failed"}}
+	e.SetExecutor(mock)
+
+	goal := &Goal{
+		GoalID:      "g-sync-fail",
+		Description: "sync fail test",
+		State:       StateExecuting,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	plan := &Plan{GoalID: "g-sync-fail", PlanVersion: "1", Tasks: []TaskNode{
+		{TaskID: "t1", Description: "task one", MustHaves: []string{"mh-1"}},
+		{TaskID: "t2", Description: "task two", MustHaves: []string{"mh-2"}},
+	}}
+	task := newEngineTestTask(e, goal, plan, &Budget{GoalID: "g-sync-fail", MaxRounds: 3})
+	t.Cleanup(task.cancel)
+
+	// Must not panic; both nodes are attempted even though the first fails.
+	task.doExecuting()
+
+	if got := mock.callCount(); got != 2 {
+		t.Fatalf("executor calls = %d, want 2 (task continues after failure)", got)
+	}
+	entry, err := store.ReadLogEntry("g-sync-fail", "t1_executing.log")
+	if err != nil {
+		t.Fatalf("expected t1 execution log: %v", err)
+	}
+	if !strings.Contains(string(entry), `"FAIL"`) {
+		t.Errorf("execution log missing FAIL status: %s", string(entry))
+	}
+	if !strings.Contains(string(entry), "sync execution failed") {
+		t.Errorf("execution log missing failure detail: %s", string(entry))
+	}
+	// The second node should also have an execution log (not skipped).
+	if _, err := store.ReadLogEntry("g-sync-fail", "t2_executing.log"); err != nil {
+		t.Errorf("expected t2 execution log (task continues): %v", err)
+	}
+}
+
+// ===================== P0-05: crash recovery =====================
+
+// crashStoreTask creates a persisted goal through a fresh engine, then
+// shuts the engine down immediately to simulate a crash (disk state remains,
+// in-memory task goroutine is cancelled). It returns the persisted goalID.
+func crashStoreTask(t *testing.T, cfg Config, store *Store, notifier *mockNotifier) string {
+	t.Helper()
+	e := NewEngine(cfg, store, notifier)
+	g, err := e.NewGoal("recover me", "scope", "telegram", "chat-42")
+	if err != nil {
+		t.Fatalf("NewGoal: %v", err)
+	}
+	e.Shutdown() // simulate crash: cancel goroutine, leave disk state
+	return g.GoalID
+}
+
+func TestEngineRecoverNonTerminal(t *testing.T) {
+	store := tempStore(t)
+	notifier := &mockNotifier{}
+	goalID := crashStoreTask(t, DefaultConfig(), store, notifier)
+
+	// Rebuild the engine as if the server restarted.
+	e2 := NewEngine(DefaultConfig(), store, notifier)
+	t.Cleanup(func() { e2.Shutdown() })
+
+	recovered := e2.Recover()
+	if len(recovered) != 1 {
+		t.Fatalf("Recover returned %d summaries, want 1: %+v", len(recovered), recovered)
+	}
+	if recovered[0].GoalID != goalID {
+		t.Errorf("recovered goal id = %q, want %q", recovered[0].GoalID, goalID)
+	}
+	if recovered[0].State != string(StatePlanning) {
+		t.Errorf("recovered state = %q, want %q", recovered[0].State, string(StatePlanning))
+	}
+
+	// Task must be present in memory again.
+	if _, ok := e2.tasks.Load(goalID); !ok {
+		t.Fatal("task not present in e.tasks after Recover")
+	}
+
+	// The resumed task goroutine must be routable: a reply to its gates should
+	// no longer report "goal not found".
+	if err := e2.Reply("plan", goalID, "approve", "ok"); err != nil {
+		t.Errorf("Reply after Recover: %v", err)
+	}
+
+	// List() (from the store) must also report the recovered goal.
+	listed := e2.List()
+	if len(listed) != 1 || listed[0].GoalID != goalID {
+		t.Errorf("List() after Recover = %+v, want 1 entry with id %q", listed, goalID)
+	}
+}
+
+// TestEngineRecoverLegacyStateNormalizes verifies backward compatibility with
+// old saves (P0-2/P0-3/P0-4): a goal.json whose state is one of the removed
+// legacy states (GROUNDING/EVALUATING/REVIEWING/FINAL_APPROVAL) must load
+// without panic and be normalized to PLANNING by the run loop's default branch.
+func TestEngineRecoverLegacyStateNormalizes(t *testing.T) {
+	legacyStates := []State{
+		State("GROUNDING"),
+		State("EVALUATING"),
+		State("REVIEWING"),
+		State("FINAL_APPROVAL"),
+	}
+
+	for _, legacy := range legacyStates {
+		t.Run(string(legacy), func(t *testing.T) {
+			store := tempStore(t)
+			notifier := &mockNotifier{}
+			goalID := "g-legacy-" + strings.ToLower(strings.ReplaceAll(string(legacy), "_", "-"))
+
+			plan := &Plan{GoalID: goalID, PlanVersion: "legacy-v1", Tasks: []TaskNode{
+				{TaskID: "t1", Description: "legacy subtask"},
+			}}
+			legacyGoal := &Goal{
+				GoalID:      goalID,
+				Description: "legacy save",
+				State:       legacy, // deliberately an old-state string
+				CreatedAt:   time.Now(),
+				UpdatedAt:   time.Now(),
+			}
+			if err := store.SaveAll(goalID, legacyGoal, plan, &Budget{GoalID: goalID}); err != nil {
+				t.Fatalf("SaveAll legacy save: %v", err)
+			}
+
+			e := NewEngine(DefaultConfig(), store, notifier)
+			t.Cleanup(func() { e.Shutdown() })
+
+			recovered := e.Recover()
+			if len(recovered) != 1 {
+				t.Fatalf("Recover returned %d summaries, want 1: %+v", len(recovered), recovered)
+			}
+
+			// The run-loop default branch must normalize the legacy state to
+			// PLANNING asynchronously. Poll until the goroutine has run once.
+			deadline := time.Now().Add(3 * time.Second)
+			var normalized bool
+			for time.Now().Before(deadline) {
+				g, err := store.LoadState(goalID)
+				if err == nil && g.State == StatePlanning {
+					normalized = true
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !normalized {
+				g, _ := store.LoadState(goalID)
+				t.Fatalf("legacy state %s not normalized to PLANNING, got %q", legacy, g.State)
+			}
+		})
+	}
+}
+
+func TestEngineRecoverSkipsTerminal(t *testing.T) {
+	store := tempStore(t)
+	notifier := &mockNotifier{}
+	goalID := crashStoreTask(t, DefaultConfig(), store, notifier)
+
+	// Mark the goal terminal on disk (e.g. it completed before the crash).
+	goal, err := store.LoadState(goalID)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	goal.State = StateCompleted
+	if err := store.SaveState(goalID, goal); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	e2 := NewEngine(DefaultConfig(), store, notifier)
+	t.Cleanup(func() { e2.Shutdown() })
+
+	recovered := e2.Recover()
+	if len(recovered) != 0 {
+		t.Fatalf("Recover returned %d summaries for terminal task, want 0", len(recovered))
+	}
+	if _, ok := e2.tasks.Load(goalID); ok {
+		t.Fatal("terminal task was resumed in memory, want skip")
+	}
+}
+
+func TestEngineRecoverSkipsCorrupt(t *testing.T) {
+	store := tempStore(t)
+	notifier := &mockNotifier{}
+	goalID := crashStoreTask(t, DefaultConfig(), store, notifier)
+
+	// Corrupt the plan_version invariant so LoadTask rejects the goal.
+	goal, err := store.LoadState(goalID)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	goal.PlanVersion = "999" // must mismatch plan.PlanVersion ("1")
+	if err := store.SaveState(goalID, goal); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	e2 := NewEngine(DefaultConfig(), store, notifier)
+	t.Cleanup(func() { e2.Shutdown() })
+
+	// Must not panic; corrupt goal is skipped.
+	recovered := e2.Recover()
+	if len(recovered) != 0 {
+		t.Fatalf("Recover returned %d summaries for corrupt task, want 0", len(recovered))
+	}
+	if _, ok := e2.tasks.Load(goalID); ok {
+		t.Fatal("corrupt task was resumed in memory, want skip")
+	}
+}
+
+func TestEngineRecoverIdempotent(t *testing.T) {
+	store := tempStore(t)
+	notifier := &mockNotifier{}
+	goalID := crashStoreTask(t, DefaultConfig(), store, notifier)
+
+	e2 := NewEngine(DefaultConfig(), store, notifier)
+	t.Cleanup(func() { e2.Shutdown() })
+
+	first := e2.Recover()
+	second := e2.Recover()
+	if len(first) != 1 {
+		t.Fatalf("first Recover returned %d summaries, want 1", len(first))
+	}
+	if len(second) != 0 {
+		// Second call is idempotent: the goal is already in memory and is
+		// skipped, so no new summaries are returned and no goroutine starts.
+		t.Fatalf("second Recover returned %d summaries, want 0 (idempotent skip)", len(second))
+	}
+
+	// Exactly one in-memory task goroutine entry must exist.
+	count := 0
+	e2.tasks.Range(func(key, value any) bool {
+		count++
+		if key != goalID {
+			t.Errorf("unexpected task in memory: %v", key)
+		}
+		return true
+	})
+	if count != 1 {
+		t.Errorf("in-memory tasks after double Recover = %d, want 1", count)
+	}
 }

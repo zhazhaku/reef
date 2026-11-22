@@ -15,7 +15,7 @@ func TestGoalJSONRoundtrip(t *testing.T) {
 	g := Goal{
 		GoalID:      "goal-001",
 		Description: "实现用户登录模块",
-		State:       StateGrounding,
+		State:       StatePlanning,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 		BudgetRef:   "budget-001",
@@ -59,7 +59,7 @@ func TestGoalJSONTags(t *testing.T) {
 	data := []byte(`{
 		"goal_id": "g1",
 		"description": "test desc",
-		"state": "GROUNDING",
+		"state": "PLANNING",
 		"created_at": "2026-08-01T10:00:00Z",
 		"updated_at": "2026-08-01T10:00:00Z",
 		"budget_ref": "b1",
@@ -73,8 +73,8 @@ func TestGoalJSONTags(t *testing.T) {
 	if g.GoalID != "g1" {
 		t.Errorf("GoalID: got %q, want %q", g.GoalID, "g1")
 	}
-	if g.State != StateGrounding {
-		t.Errorf("State: got %q, want %q", g.State, StateGrounding)
+	if g.State != StatePlanning {
+		t.Errorf("State: got %q, want %q", g.State, StatePlanning)
 	}
 	if g.BudgetRef != "b1" {
 		t.Errorf("BudgetRef: got %q, want %q", g.BudgetRef, "b1")
@@ -90,7 +90,7 @@ func TestTaskNodeCounterDefaults(t *testing.T) {
 	tn := TaskNode{
 		TaskID:      "task-001",
 		Description: "编写登录 handler",
-		State:       StateGrounding,
+		State:       StatePlanning,
 	}
 	// Counters should default to zero
 	if tn.RepairCount != 0 {
@@ -179,8 +179,8 @@ func TestPlanJSONRoundtrip(t *testing.T) {
 		GoalID:      "goal-001",
 		PlanVersion: "v1",
 		Tasks: []TaskNode{
-			{TaskID: "t1", Description: "子任务1", State: StateGrounding},
-			{TaskID: "t2", Description: "子任务2", State: StateGrounding, Dependencies: []string{"t1"}},
+			{TaskID: "t1", Description: "子任务1", State: StatePlanning},
+			{TaskID: "t2", Description: "子任务2", State: StatePlanning, Dependencies: []string{"t1"}},
 		},
 		Capabilities: []string{"go", "bash", "github"},
 	}
@@ -426,7 +426,7 @@ func TestGoalNewFieldsOmitempty(t *testing.T) {
 	g := Goal{
 		GoalID:      "goal-003",
 		Description: "minimal goal",
-		State:       StateGrounding,
+		State:       StatePlanning,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 		BudgetRef:   "b3",

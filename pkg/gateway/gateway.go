@@ -19,7 +19,6 @@ import (
 	"github.com/zhazhaku/reef/pkg/audio/tts"
 	"github.com/zhazhaku/reef/pkg/bus"
 	"github.com/zhazhaku/reef/pkg/channels"
-	"github.com/zhazhaku/reef/pkg/channels/swarm"
 	_ "github.com/zhazhaku/reef/pkg/channels/dingtalk"
 	_ "github.com/zhazhaku/reef/pkg/channels/discord"
 	_ "github.com/zhazhaku/reef/pkg/channels/feishu"
@@ -30,9 +29,11 @@ import (
 	_ "github.com/zhazhaku/reef/pkg/channels/pico"
 	_ "github.com/zhazhaku/reef/pkg/channels/qq"
 	_ "github.com/zhazhaku/reef/pkg/channels/slack"
+	"github.com/zhazhaku/reef/pkg/channels/swarm"
 	_ "github.com/zhazhaku/reef/pkg/channels/swarm"
 	_ "github.com/zhazhaku/reef/pkg/channels/teams_webhook"
 	_ "github.com/zhazhaku/reef/pkg/channels/telegram"
+	channelui "github.com/zhazhaku/reef/pkg/channels/ui"
 	_ "github.com/zhazhaku/reef/pkg/channels/vk"
 	_ "github.com/zhazhaku/reef/pkg/channels/wecom"
 	_ "github.com/zhazhaku/reef/pkg/channels/weixin"
@@ -48,7 +49,9 @@ import (
 	"github.com/zhazhaku/reef/pkg/netbind"
 	"github.com/zhazhaku/reef/pkg/pid"
 	"github.com/zhazhaku/reef/pkg/providers"
+	"github.com/zhazhaku/reef/pkg/reef/lht"
 	reefserver "github.com/zhazhaku/reef/pkg/reef/server"
+	"github.com/zhazhaku/reef/pkg/reef/server/ui"
 	"github.com/zhazhaku/reef/pkg/state"
 	"github.com/zhazhaku/reef/pkg/tools"
 )
@@ -75,6 +78,7 @@ type services struct {
 	reloading        atomic.Bool
 	authToken        string
 	reefServer       *reefserver.Server // background Reef server (coordinator mode)
+	lhtRoleMgr       *lht.RoleManager   // LHT role configs (lht-gen/eval/rev) loaded at wiring time
 }
 
 // channelSenderAdapter adapts *channels.Manager to the reef ChannelSender interface.
@@ -84,6 +88,120 @@ type channelSenderAdapter struct {
 
 func (a *channelSenderAdapter) Send(channel, chatID string, content string) error {
 	return a.mgr.SendToChannel(context.Background(), channel, chatID, content)
+}
+
+// lhtLogNotifier implements lht.Notifier: it logs every notification and,
+// when a send callback is wired, also delivers to the user's chat channel.
+type lhtLogNotifier struct {
+	send func(channel, chatID, text string)
+}
+
+func (n lhtLogNotifier) Send(channel, chatID, text string) {
+	logger.InfoCF("lht", "notification", map[string]any{
+		"channel": channel, "chat_id": chatID, "text": text,
+	})
+	if n.send != nil {
+		n.send(channel, chatID, text)
+	}
+}
+
+// lhtRoleNames are the three LHT sub-task roles wired into the engine.
+var lhtRoleNames = []string{"lht-gen", "lht-eval", "lht-rev"}
+
+// defaultLHTRolesDir is the project-root skills/roles directory used when the
+// gateway home (REEF_HOME) does not contain the LHT role YAMLs (e.g. dev
+// workspace where the module root differs from the runtime home).
+const defaultLHTRolesDir = "/root/reef_server/.reef/workspace/picoclaw/skills/roles"
+
+// lhtRolesDirFromHome returns the directory holding the LHT role YAMLs. It
+// prefers the conventional home-relative location and falls back to the
+// project-root skills/roles directory when the gateway runs from a different
+// home.
+func lhtRolesDirFromHome(homePath string) string {
+	candidates := []string{
+		filepath.Join(homePath, "skills", "roles"),
+		defaultLHTRolesDir,
+	}
+	for _, dir := range candidates {
+		if _, err := os.Stat(filepath.Join(dir, "lht-gen.yaml")); err == nil {
+			return dir
+		}
+	}
+	return candidates[0]
+}
+
+// wireLHTEngine connects the LHT engine into a running gateway: it injects
+// the real executor (in-process ServerBridge), loads the three role configs
+// (lht-gen / lht-eval / lht-rev), registers the REST/SSE routes and the
+// /lht command handler, and recovers persisted non-terminal goals after a
+// crash/restart.
+func wireLHTEngine(
+	svc *services,
+	agentLoop *agent.AgentLoop,
+	homePath string,
+	serverToken string,
+	reefSrv *reefserver.Server,
+) {
+	lhtStore := lht.NewStore(filepath.Join(homePath, "workspace", "longhorizon"))
+	lhtNotifier := lhtLogNotifier{send: func(channel, chatID, text string) {
+		if err := svc.ChannelManager.SendToChannel(context.Background(), channel, chatID, text); err != nil {
+			logger.InfoCF("lht", "notification-send-failed", map[string]any{"channel": channel, "chat_id": chatID, "err": err.Error()})
+		}
+	}}
+	lhtEngine := lht.NewEngine(lht.DefaultConfig(), lhtStore, lhtNotifier)
+
+	// 1) Executor injection: LHT subtasks dispatch to the real in-process
+	//    scheduler through the ServerBridge instead of the simulated one.
+	if bridge := reefSrv.Bridge(); bridge != nil {
+		lhtEngine.SetExecutor(lht.NewBridgeExecutor(bridge))
+	} else {
+		logger.InfoCF("lht", "executor-bridge-unavailable", map[string]any{"mode": "simulated"})
+	}
+
+	// 2) Three role configs (lht-gen / lht-eval / lht-rev): load and
+	//    validate. Real Launch() is intentionally deferred to the future
+	//    EXECUTING stage — spawning role processes here would create
+	//    duplicate connections. EnsureRole failure is non-fatal.
+	roleMgr := lht.NewRoleManager(lhtRolesDirFromHome(homePath))
+	for _, roleName := range lhtRoleNames {
+		if _, err := roleMgr.EnsureRole(roleName); err != nil {
+			logger.InfoCF("lht", "role-ensure-failed", map[string]any{"role": roleName, "err": err.Error()})
+		} else {
+			logger.InfoCF("lht", "role-ensured", map[string]any{"role": roleName})
+		}
+	}
+	svc.lhtRoleMgr = roleMgr
+
+	lhtAPI := lht.NewAPIHandler(lhtEngine, lhtStore)
+	reefSrv.RegisterRoutes(lhtAPI.RegisterRoutes)
+
+	// Forward LHT events to the UI EventBus (lht.js listens on /api/v2/events).
+	if uiHandler := reefSrv.UIHandler(); uiHandler != nil {
+		uiBus := uiHandler.EventBus()
+		origHook := lhtEngine.EventHook
+		lhtEngine.EventHook = func(evt, goalID string, data any) {
+			if origHook != nil {
+				origHook(evt, goalID, data)
+			}
+			uiBus.Publish(ui.Event{Type: evt, Data: map[string]any{"goal_id": goalID, "data": data}})
+		}
+	}
+
+	// /lht command family on message channels (with doctor health check).
+	handler := lht.NewLhtHandler(lhtEngine)
+	handler.SetDoctor(lht.NewDoctor(lhtStore).WithBaseURL("http://127.0.0.1:8081").WithEngine(lhtEngine))
+	agentLoop.SetLhtHandler(handler)
+
+	// 3) Crash recovery: reload persisted goals and resume non-terminal
+	//    tasks after a restart. serverToken is reserved for future role
+	//    Launch() calls.
+	recovered := lhtEngine.Recover()
+	logger.InfoCF("lht", "LHT engine recovered %d task(s)", map[string]any{"count": len(recovered), "server_token": serverToken != ""})
+	for _, g := range recovered {
+		lhtNotifier.Send("", "", fmt.Sprintf("[RECOVER] 已恢复任务 %s（状态: %s）", g.GoalID, g.State))
+	}
+
+	logger.InfoCF("lht", "LHT Engine wired (REST /api/v2/lht/* + SSE + /lht + executor + roles + recovery)", nil)
 }
 
 type startupBlockedProvider struct {
@@ -250,6 +368,22 @@ func RunWithConfig(cfg *config.Config, debug bool, homePath string, allowEmptySt
 		gb.SetChannelSender(&channelSenderAdapter{mgr: runningServices.ChannelManager})
 		_ = gb.Start(context.Background())
 		logger.InfoCF("reef", "GatewayBridge wired for result delivery", nil)
+		// ── UI live-step bridge: forward bus outbound (thought/tool_call/
+		// tool_feedback/final) to the UI SSE event bus (阶段 B B2).
+		if uiHandler := reefSrv.UIHandler(); uiHandler != nil {
+			uiHandler.StartBridge(msgBus)
+			logger.InfoCF("ui", "UI agent-step bridge started", nil)
+			// Wire the in-process UI channel to the UI handler so that UI chat
+			// session messages can trigger agent execution (阶段 C 生产接线 P2-1).
+			if uiCh, ok := runningServices.ChannelManager.GetChannel("ui"); ok {
+				if uc, ok := uiCh.(*channelui.UIChannel); ok {
+					uiHandler.SetUIChannel(uc)
+					logger.InfoCF("ui", "UI channel wired to UI handler", nil)
+				}
+			}
+		}
+		// ── LHT Engine wiring (executor + roles + recovery + REST/SSE + /lht) ──
+		wireLHTEngine(runningServices, agentLoop, homePath, pidData.Token, reefSrv)
 	}
 
 	// Setup manual reload channel for /reload endpoint
@@ -470,6 +604,22 @@ func Run(debug bool, homePath, configPath string, allowEmptyStartup bool) (runEr
 		gb.SetChannelSender(&channelSenderAdapter{mgr: runningServices.ChannelManager})
 		_ = gb.Start(context.Background())
 		logger.InfoCF("reef", "GatewayBridge wired for result delivery", nil)
+		// ── UI live-step bridge: forward bus outbound (thought/tool_call/
+		// tool_feedback/final) to the UI SSE event bus (阶段 B B2).
+		if uiHandler := reefSrv.UIHandler(); uiHandler != nil {
+			uiHandler.StartBridge(msgBus)
+			logger.InfoCF("ui", "UI agent-step bridge started", nil)
+			// Wire the in-process UI channel to the UI handler so that UI chat
+			// session messages can trigger agent execution (阶段 C 生产接线 P2-1).
+			if uiCh, ok := runningServices.ChannelManager.GetChannel("ui"); ok {
+				if uc, ok := uiCh.(*channelui.UIChannel); ok {
+					uiHandler.SetUIChannel(uc)
+					logger.InfoCF("ui", "UI channel wired to UI handler", nil)
+				}
+			}
+		}
+		// ── LHT Engine wiring (executor + roles + recovery + REST/SSE + /lht) ──
+		wireLHTEngine(runningServices, agentLoop, homePath, pidData.Token, reefSrv)
 	}
 
 	// Setup manual reload channel for /reload endpoint
@@ -1109,21 +1259,29 @@ func runReefServerMode(cfg *config.Config) error {
 	}
 
 	srvCfg := reefserver.Config{
-		WebSocketAddr:         settings.WSAddr,
-		AdminAddr:             adminAddr,
-		Token:                 settings.Token,
-		HeartbeatTimeout:      30 * time.Second,
-		HeartbeatScan:         5 * time.Second,
-		QueueMaxLen:           maxQueue,
-		QueueMaxAge:           10 * time.Minute,
-		MaxEscalations:        maxEscalations,
-		WebhookURLs:           settings.WebhookURLs,
-		StoreType:             settings.StoreType,
-		StorePath:             settings.StorePath,
-		Strategy:              settings.Strategy,
-		DefaultTimeoutMs:      settings.DefaultTimeoutMs,
+		WebSocketAddr:          settings.WSAddr,
+		AdminAddr:              adminAddr,
+		Token:                  settings.Token,
+		HeartbeatTimeout:       30 * time.Second,
+		HeartbeatScan:          5 * time.Second,
+		QueueMaxLen:            maxQueue,
+		QueueMaxAge:            10 * time.Minute,
+		MaxEscalations:         maxEscalations,
+		WebhookURLs:            settings.WebhookURLs,
+		StoreType:              settings.StoreType,
+		StorePath:              settings.StorePath,
+		Strategy:               settings.Strategy,
+		DefaultTimeoutMs:       settings.DefaultTimeoutMs,
 		TimeoutScanIntervalSec: settings.TimeoutScanSec,
-		StarvationThresholdMs: settings.StarvationBoostMs,
+		StarvationThresholdMs:  settings.StarvationBoostMs,
+		SessionDir:             filepath.Join(cfg.WorkspacePath(), "sessions"),
+		SessionDBPath:          filepath.Join(cfg.WorkspacePath(), "sessions", "seahorse.db"),
+		BoardDir:               filepath.Join(cfg.WorkspacePath(), "board"),
+		// REEF_BOARD_URL 指向独立白板服务时，本进程不写本地账本，改为远端模式。
+		// 用环境变量而不是 config 字段：白板地址是部署形态（单机 vs 多机）的
+		// 属性，不是 agent 行为配置，放进 config.json 容易跟着配置一起被复制到
+		// 另一台机器上，导致两台机器都以为自己在写同一个账本。
+		BoardURL: os.Getenv("REEF_BOARD_URL"),
 	}
 
 	// Configure TLS if enabled
@@ -1210,21 +1368,29 @@ func startReefServerBackground(cfg *config.Config) *reefserver.Server {
 	}
 
 	srvCfg := reefserver.Config{
-		WebSocketAddr:    settings.WSAddr,
-		AdminAddr:        adminAddr,
-		Token:            settings.Token,
-		HeartbeatTimeout: 30 * time.Second,
-		HeartbeatScan:    5 * time.Second,
-		QueueMaxLen:      maxQueue,
-		QueueMaxAge:      10 * time.Minute,
-		MaxEscalations:   maxEscalations,
-		WebhookURLs:           settings.WebhookURLs,
-		StoreType:             settings.StoreType,
-		StorePath:             settings.StorePath,
-		Strategy:              settings.Strategy,
-		DefaultTimeoutMs:      settings.DefaultTimeoutMs,
+		WebSocketAddr:          settings.WSAddr,
+		AdminAddr:              adminAddr,
+		Token:                  settings.Token,
+		HeartbeatTimeout:       30 * time.Second,
+		HeartbeatScan:          5 * time.Second,
+		QueueMaxLen:            maxQueue,
+		QueueMaxAge:            10 * time.Minute,
+		MaxEscalations:         maxEscalations,
+		WebhookURLs:            settings.WebhookURLs,
+		StoreType:              settings.StoreType,
+		StorePath:              settings.StorePath,
+		Strategy:               settings.Strategy,
+		DefaultTimeoutMs:       settings.DefaultTimeoutMs,
 		TimeoutScanIntervalSec: settings.TimeoutScanSec,
-		StarvationThresholdMs: settings.StarvationBoostMs,
+		StarvationThresholdMs:  settings.StarvationBoostMs,
+		SessionDir:             filepath.Join(cfg.WorkspacePath(), "sessions"),
+		SessionDBPath:          filepath.Join(cfg.WorkspacePath(), "sessions", "seahorse.db"),
+		BoardDir:               filepath.Join(cfg.WorkspacePath(), "board"),
+		// REEF_BOARD_URL 指向独立白板服务时，本进程不写本地账本，改为远端模式。
+		// 用环境变量而不是 config 字段：白板地址是部署形态（单机 vs 多机）的
+		// 属性，不是 agent 行为配置，放进 config.json 容易跟着配置一起被复制到
+		// 另一台机器上，导致两台机器都以为自己在写同一个账本。
+		BoardURL: os.Getenv("REEF_BOARD_URL"),
 	}
 
 	if settings.TLSEnabled {
