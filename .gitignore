@@ -81,3 +81,20 @@ docker/data
 # Python cache
 __pycache__/
 *.pyc
+
+# ── 运行时/构建产物（2026-11-22 补）────────────────────────────────
+# 会话记录：含完整对话历史，绝不入库
+/.reef/
+# 编译出来的可执行文件（ARM64 本机构建）
+/board
+/lht-bootstrap
+# 临时目录（编译备份、探针输出等）
+/tmp/
+# 补丁过程中的备份文件
+*.bak.*
+*.orig
+# 前端依赖（6163 文件，任何一份 clone 都能 npm install 重建）
+node_modules/
+# Vite/TS 增量缓存
+.vite/
+*.tsbuildinfo
