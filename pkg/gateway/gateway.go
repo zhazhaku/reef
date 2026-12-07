@@ -337,6 +337,13 @@ func RunWithConfig(cfg *config.Config, debug bool, homePath string, allowEmptySt
 		if reefSrv != nil {
 			bridge := reefSrv.Bridge()
 			agentLoop.RegisterReefTools(bridge)
+			// 事件驱动唤醒（docs/EVENT_DRIVEN_DESIGN_V1.md 的 A1）：
+			// 把 agent 注入端点接上。未装配时 POST /api/v2/agent/inject 返回 503，
+			// 所以对现有行为零影响。
+			if adm := reefSrv.AdminHandler(); adm != nil {
+				adm.SetAgentInjector(newAgentInjector(agentLoop), 50)
+				logger.InfoCF("reef", "agent inject endpoint enabled (max 50 wakes/day)", nil)
+			}
 			logger.InfoCF("reef", "Reef coordination tools registered for Hermes Coordinator", nil)
 		}
 	}
@@ -364,6 +371,12 @@ func RunWithConfig(cfg *config.Config, debug bool, homePath string, allowEmptySt
 	// Wire GatewayBridge so task results are delivered back to chat channels.
 	if reefSrv != nil {
 		runningServices.reefServer = reefSrv
+		// 通知端点必须在 services 起来之后装配：ChannelManager 是在
+		// setupAndStartServices 里创建的，在那之前它还是 nil。
+		if adm := reefSrv.AdminHandler(); adm != nil && runningServices.ChannelManager != nil {
+			adm.SetNotifier(newAgentNotifier(runningServices.ChannelManager))
+			logger.InfoCF("reef", "agent notify endpoint enabled", nil)
+		}
 		gb := reefserver.NewGatewayBridge(reefSrv.Scheduler(), nil)
 		gb.SetChannelSender(&channelSenderAdapter{mgr: runningServices.ChannelManager})
 		_ = gb.Start(context.Background())
@@ -573,6 +586,13 @@ func Run(debug bool, homePath, configPath string, allowEmptyStartup bool) (runEr
 		if reefSrv != nil {
 			bridge := reefSrv.Bridge()
 			agentLoop.RegisterReefTools(bridge)
+			// 事件驱动唤醒（docs/EVENT_DRIVEN_DESIGN_V1.md 的 A1）：
+			// 把 agent 注入端点接上。未装配时 POST /api/v2/agent/inject 返回 503，
+			// 所以对现有行为零影响。
+			if adm := reefSrv.AdminHandler(); adm != nil {
+				adm.SetAgentInjector(newAgentInjector(agentLoop), 50)
+				logger.InfoCF("reef", "agent inject endpoint enabled (max 50 wakes/day)", nil)
+			}
 			logger.InfoCF("reef", "Reef coordination tools registered for Hermes Coordinator", nil)
 		}
 	}
@@ -600,6 +620,12 @@ func Run(debug bool, homePath, configPath string, allowEmptyStartup bool) (runEr
 	// Wire GatewayBridge so task results are delivered back to chat channels.
 	if reefSrv != nil {
 		runningServices.reefServer = reefSrv
+		// 通知端点必须在 services 起来之后装配：ChannelManager 是在
+		// setupAndStartServices 里创建的，在那之前它还是 nil。
+		if adm := reefSrv.AdminHandler(); adm != nil && runningServices.ChannelManager != nil {
+			adm.SetNotifier(newAgentNotifier(runningServices.ChannelManager))
+			logger.InfoCF("reef", "agent notify endpoint enabled", nil)
+		}
 		gb := reefserver.NewGatewayBridge(reefSrv.Scheduler(), nil)
 		gb.SetChannelSender(&channelSenderAdapter{mgr: runningServices.ChannelManager})
 		_ = gb.Start(context.Background())

@@ -155,6 +155,19 @@ type TaskDispatchPayload struct {
 	// MaxRounds 是同一任务的重试轮次上限（0 = 不限）。server 侧的轮次闸
 	// 用它，client 收到只是留痕（便于日志对账）。
 	MaxRounds int `json:"max_rounds,omitempty"`
+
+	// GateRequired / GateScript 是任务级验收脚本。
+	//
+	// 为什么这两个字段必须随派发一起下发：gate 的判据在 server 侧
+	// （Task.GateRequired / Task.GateScript），但脚本只能在 client 侧的
+	// 工作目录里跑（判据要看的是产物文件，不是账本）。不传下去，
+	// client 就不知道该跑什么，`task_gate_result` 永远是 0 条 ——
+	// 11-25 那次 12 个 research gate 全是人工 sh 出来的，就是这个缺口。
+	//
+	// 向后兼容：旧 client 会忽略未知 JSON 字段，等价于 GateRequired=false，
+	// 行为退化成「不做 gate 校验」，不会卡住任务。
+	GateRequired bool   `json:"gate_required,omitempty"`
+	GateScript   string `json:"gate_script,omitempty"`
 }
 
 // TaskProgressPayload is sent by Client to report task execution progress.
@@ -175,6 +188,13 @@ type TaskCompletedPayload struct {
 	Result          map[string]any `json:"result"`
 	ExecutionTimeMs int64          `json:"execution_time_ms"`
 	Timestamp       int64          `json:"timestamp"`
+
+	// TokensUsed 是本任务累计消耗的 token（含所有 sub-turn）。
+	//
+	// 记忆融合 P3 的数据源：有了它，账本里每个完成的任务都留下真实消耗，
+	// 「同类任务该给多少预算」才有据可依。旧协议没有这个字段，
+	// 预算建议表只能靠人工在笔记里记「中位数 4.2 万」。
+	TokensUsed int64 `json:"tokens_used,omitempty"`
 
 	// GateOK 是 client 执行 gate 脚本的结果。仅在任务 GateRequired=true 时有意义。
 	GateOK bool `json:"gate_ok,omitempty"`

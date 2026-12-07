@@ -1,6 +1,13 @@
-//go:build !amd64 && !arm64 && !riscv64 && !mips64 && !ppc64
+//go:build !amd64 && !arm64 && !arm && !riscv64 && !mips64 && !ppc64
 
 package feishu
+
+// 2026-11-27：arm（armv7l）从 stub 里排除，改用真实实现。
+// 起因：小澜（树莓派 3B，armv7l）升级到 a9 后飞书通道直接不可用，
+// 日志：feishu channel is not supported on 32-bit architectures。
+// 核查 feishu_64.go 只用了 atomic.Value / atomic.Bool（标准库，32 位完全支持），
+// 没有 unsafe / uintptr / math/bits 之类真正的 64 位依赖，
+// 所以这里的限制是保守策略而非技术必需。386 等仍保持 stub 不动。
 
 import (
 	"context"

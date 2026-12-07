@@ -28,8 +28,8 @@ func TestConstants(t *testing.T) {
 	}
 
 	// Fanout
-	if LeafMinFanout != 8 {
-		t.Errorf("expected LeafMinFanout = 8, got %d", LeafMinFanout)
+	if LeafMinFanout != 24 {
+		t.Errorf("expected LeafMinFanout = 24, got %d", LeafMinFanout)
 	}
 	if CondensedMinFanout != 4 {
 		t.Errorf("expected CondensedMinFanout = 4, got %d", CondensedMinFanout)
@@ -39,8 +39,8 @@ func TestConstants(t *testing.T) {
 	}
 
 	// Token targets
-	if LeafChunkTokens != 20000 {
-		t.Errorf("expected LeafChunkTokens = 20000, got %d", LeafChunkTokens)
+	if LeafChunkTokens != 60000 {
+		t.Errorf("expected LeafChunkTokens = 60000, got %d", LeafChunkTokens)
 	}
 	if LeafTargetTokens != 1200 {
 		t.Errorf("expected LeafTargetTokens = 1200, got %d", LeafTargetTokens)

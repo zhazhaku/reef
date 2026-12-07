@@ -125,8 +125,8 @@ func TestCompactLeaf(t *testing.T) {
 	ctx := context.Background()
 
 	// Create enough messages to trigger leaf compaction:
-	// Need > FreshTailCount(32) evictable messages with >= LeafMinFanout(8) contiguous
-	for i := 0; i < 40; i++ {
+	// Need > FreshTailCount(32) evictable messages with >= LeafMinFanout(24) contiguous
+	for i := 0; i < 60; i++ {
 		m, _ := s.AddMessage(ctx, convID, "user", "message content for compaction test", "", false, 100)
 		s.AppendContextMessage(ctx, convID, m.ID)
 	}

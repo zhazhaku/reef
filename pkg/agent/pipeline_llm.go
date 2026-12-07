@@ -336,6 +336,7 @@ func (p *Pipeline) CallLLM(
 				SessionKey: ts.sessionKey,
 				Reason:     ContextCompressReasonRetry,
 				Budget:     ts.agent.ContextWindow,
+				MaxTokens:  ts.agent.MaxTokens,
 			}); compactErr != nil {
 				logger.WarnCF("agent", "Context overflow compact failed", map[string]any{
 					"session_key": ts.sessionKey,

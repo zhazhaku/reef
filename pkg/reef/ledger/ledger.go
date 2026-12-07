@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -44,8 +45,11 @@ const (
 	EvTaskLeaseExpired  = "task_lease_expired"
 	EvTaskProgress      = "task_progress"
 	EvTaskCompleted     = "task_completed"
-	EvTaskFailed        = "task_failed"
-	EvTaskCancelled     = "task_cancelled"
+	// EvTraceArchived 记录「某任务的会话文件已归档」。
+	// 与 task_completed 分开：完成是事实，归档是可恢复性证据。
+	EvTraceArchived = "trace_archived"
+	EvTaskFailed    = "task_failed"
+	EvTaskCancelled = "task_cancelled"
 	// EvTaskReassigned 记录「同一个 taskID 换了执行者」。
 	// 与 task_claimed 的区别：claimed 是客户端主动抢（CAS 竞争），
 	// reassigned 是人在暂停后强制指派，不走 CAS，attempt 直接 +1。
@@ -80,6 +84,21 @@ const (
 	// 没有这条事件就回答不了"谁把预算从 50 万改到 200 万"。
 	// payload: {budget, by, note}
 	EvTaskBudgetUpdated = "task_budget_updated"
+
+	// ---- P2-C：dreaming 闭环 ----
+	//
+	// dreams 是 reflector 自动产出的学习条目（memory/dreams/YYYYMMDD.md），
+	// 但它们只是「候选」—— 要不要变成长期规则、要不要变成任务，
+	// 必须经过人裁决。这条事件就是裁决的落账点。
+	//
+	// 为什么需要它（m2 §6.2 第 5 项）：没有裁决记录，dreams 就只是一堆
+	// 越积越多的文本，既不知道哪些被采纳过，也无法回答
+	// 「这条 lesson 是第几次被提出来」。有了 decided 事件，
+	// 每条 dream 的处置（accept/reject/defer）都变成可查事实。
+	//
+	// 与 task_gate_approval 的区别：那是「任务能不能开工」，
+	// 这是「学到的这条东西要不要当真」。前者拦执行，后者定认知。
+	EvDreamNoteDecided = "dream_note_decided"
 )
 
 // Event is one immutable record in the log.
@@ -432,6 +451,200 @@ func (l *Ledger) Close() error {
 	err := l.f.Close()
 	l.f = nil
 	return err
+}
+
+// RewriteResult 描述一次链重建的结果。
+type RewriteResult struct {
+	Events      int    `json:"events"`
+	FilesBefore int    `json:"files_before"`
+	OldFirstSeq int64  `json:"old_first_seq"`
+	OldLastSeq  int64  `json:"old_last_seq"`
+	NewLastSeq  int64  `json:"new_last_seq"`
+	OldTip      string `json:"old_tip"`
+	NewTip      string `json:"new_tip"`
+}
+
+// RewriteChain 重新编号 seq（1..N）并重算 prev/hash 链，再按事件时间重写分片。
+//
+// 使用场景：账本被外部工具「按类型过滤」瘦身后（保留业务事件、删掉心跳），
+// 原 seq 与 prev 指针都会断裂 —— Verify 要求 seq 从 1 连续递增、且 prev 指向
+// 前一条的 hash，所以过滤之后必须重建链，否则 verify 永远失败。
+//
+// 两种修法对比：
+//   - 只重算 hash 不动 seq：链能连上，但仍会报 `seq gap`，verify 照样 false
+//   - 重排 seq（本函数）：seq 变 1..N，verify 可全绿；代价是历史 seq 编号变化
+//     （payload 里不含自引用 seq，flow 投影由事件重算，因此无副作用）
+//
+// 调用前必须停止 writer（board 服务），否则并发 Append 会与重写交错。
+// 原始数据应已另行归档（如 archive-YYYYMMDD/），本函数只重写 l.dir 下的分片。
+func (l *Ledger) RewriteChain() (RewriteResult, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	files, err := l.dayFiles()
+	if err != nil {
+		return RewriteResult{}, err
+	}
+	var events []Event
+	for _, path := range files {
+		f, err := os.Open(path)
+		if err != nil {
+			return RewriteResult{}, fmt.Errorf("ledger: open %s: %w", filepath.Base(path), err)
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var ev Event
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				f.Close()
+				return RewriteResult{}, fmt.Errorf("ledger: corrupt line in %s: %w", filepath.Base(path), err)
+			}
+			events = append(events, ev)
+		}
+		if err := sc.Err(); err != nil {
+			f.Close()
+			return RewriteResult{}, err
+		}
+		f.Close()
+	}
+	if len(events) == 0 {
+		return RewriteResult{}, errors.New("ledger: no events to rewrite")
+	}
+
+	res := RewriteResult{
+		Events:      len(events),
+		FilesBefore: len(files),
+		OldFirstSeq: events[0].Seq,
+		OldLastSeq:  events[len(events)-1].Seq,
+		OldTip:      events[len(events)-1].Hash,
+	}
+
+	// 记录原分片的属主，写回时保留。
+	//
+	// 为什么必须做：本函数通常在 sudo / root 下执行（要停服务、改目录），
+	// 而 os.OpenFile 创建的新文件属主是「当前进程用户」= root。rename 之后
+	// 分片就变成 root:root，而 board 服务以 User=ubuntu 运行 ——
+	// 下一次 Append 打开当天文件时直接 permission denied，board 起不来，
+	// systemd 每 5 秒重启一次，无限循环（2026-12-01 实测 NRestarts=197）。
+	ownerUID, ownerGID := -1, -1
+	if len(files) > 0 {
+		if fi, err := os.Stat(files[0]); err == nil {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+				ownerUID, ownerGID = int(st.Uid), int(st.Gid)
+			}
+		}
+	}
+
+	// 稳定排序：先按时间，再按原 seq（同毫秒内保持原有相对顺序）
+	sort.SliceStable(events, func(i, j int) bool {
+		if events[i].Ts != events[j].Ts {
+			return events[i].Ts < events[j].Ts
+		}
+		return events[i].Seq < events[j].Seq
+	})
+
+	// 重新编号 + 重算链
+	prev := ""
+	for i := range events {
+		events[i].Seq = int64(i + 1)
+		events[i].Prev = prev
+		events[i].Hash = hashEvent(events[i])
+		prev = events[i].Hash
+	}
+	res.NewLastSeq = int64(len(events))
+	res.NewTip = prev
+
+	// 按事件时间分片
+	byDay := make(map[string][]Event)
+	var order []string
+	for _, ev := range events {
+		day := time.UnixMilli(ev.Ts).Format("2006-01-02")
+		if _, ok := byDay[day]; !ok {
+			order = append(order, day)
+		}
+		byDay[day] = append(byDay[day], ev)
+	}
+	sort.Strings(order)
+
+	// 先写 .tmp 再 rename，全部成功后删除不再需要的旧分片
+	written := make(map[string]bool, len(order))
+	for _, day := range order {
+		final := filepath.Join(l.dir, "ledger-"+day+".jsonl")
+		tmp := final + ".rewrite.tmp"
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if err != nil {
+			return res, fmt.Errorf("ledger: create %s: %w", filepath.Base(tmp), err)
+		}
+		w := bufio.NewWriter(f)
+		for _, ev := range byDay[day] {
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				f.Close()
+				return res, err
+			}
+			if _, err := w.Write(append(raw, '\n')); err != nil {
+				f.Close()
+				return res, err
+			}
+		}
+		if err := w.Flush(); err != nil {
+			f.Close()
+			return res, err
+		}
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return res, err
+		}
+		if err := f.Close(); err != nil {
+			return res, err
+		}
+		// 保留原属主（见上面 ownerUID 的注释）。Chown 失败不致命：
+		// 以非 root 运行时本来就无法 chown，此时新文件属主就是本人，正确。
+		if ownerUID >= 0 {
+			if err := os.Chown(tmp, ownerUID, ownerGID); err != nil {
+				// 非 root 下 EPERM 是预期的，静默；其它错误也只在最终 verify 里体现
+				_ = err
+			}
+		}
+		if err := os.Rename(tmp, final); err != nil {
+			return res, err
+		}
+		written[final] = true
+	}
+	// 旧的 day 分片（本次不再有事件落在其中的）删除，避免残留旧 seq
+	for _, path := range files {
+		if !written[path] {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return res, fmt.Errorf("ledger: remove stale %s: %w", filepath.Base(path), err)
+			}
+		}
+	}
+
+	// 更新内存态：重新加载
+	if l.f != nil {
+		_ = l.f.Close()
+		l.f = nil
+		l.dayFile = ""
+	}
+	l.seq = 0
+	l.lastHash = ""
+	l.mem = l.mem[:0]
+	if err := l.replay(); err != nil {
+		return res, err
+	}
+	if err := l.openToday(); err != nil {
+		return res, err
+	}
+	// 当天分片也可能由本函数新建（今天是新的一天时），同样要归还属主，
+	// 否则 board 从明天起就再也写不进去。
+	if ownerUID >= 0 && l.dayFile != "" {
+		_ = os.Chown(l.dayFile, ownerUID, ownerGID)
+	}
+	return res, nil
 }
 
 // hashEvent computes the chain hash for an event.

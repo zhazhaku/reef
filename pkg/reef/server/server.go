@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -110,6 +111,15 @@ type Server struct {
 	// board is the task whiteboard; nil when BoardDir is unset.
 	board BoardClient
 
+	// ledgerWriter 是 P3 的异步账本写入器。只在远端白板模式装配；
+	// nil 表示记账走同步路径（本地模式，微秒级，不需要异步）。
+	ledgerWriter *AsyncLedgerWriter
+
+	// baseCtx/baseCancel 给后台 goroutine（ledger writer 等）提供生命周期。
+	// 与 httpServer 的 context 分开：那些是请求级的，这些要活到进程退出。
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
 	// extraRoutes — additional HTTP routes registered by the gateway
 	// (e.g. LHT REST/SSE). Executed after admin+ui routes in Start().
 	extraRoutes []func(*http.ServeMux)
@@ -145,6 +155,9 @@ func NewServer(cfg Config, logger *slog.Logger) *Server {
 	}
 
 	s := &Server{config: cfg, logger: logger}
+	// 后台 goroutine 的生命周期。Start() 之前就可能要用（装配 ledger writer），
+	// 所以在这里而不是 Start() 里创建。
+	s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
 
 	// Registry with stale callback
 	s.registry = NewRegistry(func(clientID string) {
@@ -353,8 +366,22 @@ func NewServer(cfg Config, logger *slog.Logger) *Server {
 			// 补丁 C：远端白板同样要接任务级 gate —— 否则 Oracle 那种
 			// 多 server 共用一本账的部署下，门完全不生效。
 			s.scheduler.SetGateBoard(b)
+			// P3：远端模式下把「记账」类写入（task_created / task_completed）
+			// 挪到异步队列。那是一到两次 HTTP，白板抖动时单次可达 12 秒，
+			// 卡在提交和完成处理路径上没有任何收益。
+			//
+			// 2026-11-29 实测：白板不可达 20 分钟，期间跑完的任务在账本里
+			// 一条 task_completed 都没有 —— 同步写等于「白板一挂结果全丢」。
+			lw := NewAsyncLedgerWriter(b, ledgerSpoolDir(cfg), logger)
+			s.ledgerWriter = lw
+			s.scheduler.SetLedgerWriter(lw)
+			go lw.Run(s.baseCtx)
+			logger.Info("ledger: async writer enabled (P3)",
+				slog.String("spool", ledgerSpoolDir(cfg)))
 		}
 		s.wsServer.SetBoard(s.board)
+		// P1-A：会话归档。未配置 REEF_TRACE_SESSION_DIRS 时返回 nil，零行为变化。
+		s.wsServer.SetTraceArchiver(NewTraceArchiverFromEnv(traceArchiveBoardFrom(s.board), logger))
 	}
 	s.admin.SetWebSocketServer(s.wsServer)
 
@@ -640,6 +667,10 @@ func msgTaskDispatch(task *reef.Task) reef.Message {
 		// 预算随派发下发：client 靠它建 Budget，硬闸才有电。
 		BudgetTokens: task.BudgetTokens,
 		MaxRounds:    task.MaxRounds,
+		// 任务级 gate 也随派发下发。判据在 server（Task 上），
+		// 但脚本只能在 client 的工作目录跑 —— 不下发，client 不知道该跑什么。
+		GateRequired: task.GateRequired,
+		GateScript:   task.GateScript,
 	})
 	return msg
 }
@@ -863,4 +894,24 @@ func detectAgentAddrs(port int) []AgentAddress {
 		_ = conn.Close()
 	}
 	return out
+}
+
+// ledgerSpoolDir 决定 spool 文件放哪。
+//
+// 优先跟着 workspace 走（SessionDir 的父目录 = workspace），这样：
+//
+//	<workspace>/sessions  ->  <workspace>/ledger-spool
+//
+// 运维清理会话目录时能一眼看到 spool 在哪，不用去猜。
+//
+// 都没配时退回系统临时目录 —— spool 会在重启后失效，但总比没有强，
+// 而且这种情况下场景本身就没配置好，日志里会有 warn。
+func ledgerSpoolDir(cfg Config) string {
+	if cfg.SessionDir != "" {
+		return filepath.Join(filepath.Dir(cfg.SessionDir), "ledger-spool")
+	}
+	if cfg.BoardDir != "" {
+		return filepath.Join(filepath.Dir(cfg.BoardDir), "ledger-spool")
+	}
+	return filepath.Join(os.TempDir(), "reef-ledger-spool")
 }

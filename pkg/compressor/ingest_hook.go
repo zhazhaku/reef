@@ -48,6 +48,19 @@ func (h *IngestHook) Process(ctx context.Context, content []byte) (*CompressResu
 	}
 	result.Meta["hash"] = hash
 
+	// A compressor that GROWS the payload is worse than none. Callers store
+	// compressPrefix + Content, so a ratio of 1.25 both wastes bytes and
+	// mislabels the message as compressed. Small JSON objects are the common
+	// case: SmartCrusher's structural placeholders can outweigh the payload
+	// itself (observed 1567→1956, ratio 1.25 in production). When there is no
+	// gain, return the input verbatim.
+	if result.FinalSz >= result.OriginalSz {
+		result.Content = string(content)
+		result.FinalSz = len(content)
+		result.Ratio = 1.0
+		result.Meta["skipped"] = "no_gain"
+	}
+
 	return result, nil
 }
 

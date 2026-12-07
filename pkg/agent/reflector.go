@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,9 +25,9 @@ type ReflectorConfig struct {
 // DefaultReflectorConfig returns sensible defaults for the reflector.
 func DefaultReflectorConfig() ReflectorConfig {
 	return ReflectorConfig{
-		MinTurns:            3,
-		MinToolErrors:       1,
-		MaxHistoryMessages:  40,
+		MinTurns:           3,
+		MinToolErrors:      1,
+		MaxHistoryMessages: 40,
 	}
 }
 
@@ -192,49 +193,65 @@ func runReflection(
 	return &output, nil
 }
 
-// ApplyLearnings writes learnings to the memory store.
+// ApplyLearnings 把反思结果落地。
+//
+// P2-A 改造（2026-11-27）：正文不再写进 MEMORY.md。
+// 原先每轮把 `## Recent Learnings` 整段拼进 MEMORY.md 再整体写回，
+// 导致长期记忆被机器流水账反复覆盖（详见 dreams.go 文件头）。
+// 现在：
+//
+//	learnings 正文 → memory/dreams/YYYYMMDD.md（append-only）
+//	MEMORY.md      → 只留一段指针（路径 + 条数），由 P1-B 写闸看管
 func ApplyLearnings(output *TurnReflectionOutput, memStore *MemoryStore) error {
 	if output == nil || len(output.Learnings) == 0 {
 		return nil
 	}
 
+	// 1) 正文进 dreams/
+	path, n, err := memStore.AppendDreams(output.Learnings, time.Now())
+	if err != nil {
+		return err
+	}
+
+	// 2) MEMORY.md 只更新指针段
+	relPath := path
+	if r, rerr := filepath.Rel(memStore.workspace, path); rerr == nil {
+		relPath = r
+	}
+	block := dreamPointerBlock(relPath, CountDreamEntries(path), memStore.countDreamFiles())
+
 	existing := memStore.ReadLongTerm()
+	newContent := replaceSection(existing, "## Recent Learnings", block)
+	if err := memStore.WriteLongTerm(newContent); err != nil {
+		return fmt.Errorf("apply learnings: dreams written to %s (%d entries) but MEMORY.md pointer failed: %w", path, n, err)
+	}
+	return nil
+}
 
-	// Build learnings section
-	var sb strings.Builder
-	sb.WriteString("\n## Recent Learnings\n\n")
-	sb.WriteString(fmt.Sprintf("*Reflected at %s*\n\n", time.Now().Format("2006-01-02 15:04")))
-
-	for i, l := range output.Learnings {
-		if i > 0 {
-			sb.WriteString("\n")
-		}
-		switch l.Type {
-		case "mistake":
-			sb.WriteString(fmt.Sprintf("- ❌ **Mistake**: %s\n  - Cause: %s\n  - Fix: %s\n", l.What, l.Cause, l.Fix))
-		case "success":
-			sb.WriteString(fmt.Sprintf("- ✅ **Success**: %s\n  - Why: %s\n", l.What, l.Why))
-		case "observation":
-			sb.WriteString(fmt.Sprintf("- ℹ️ **Observation**: %s\n", l.What))
-		}
+// replaceSection 用 block 替换 content 里以 heading 开头的那一节。
+// 该节的范围是「heading 的位置」到「下一个二级标题或文件末尾」。
+// heading 不存在时追加到文件末尾。
+func replaceSection(content, heading, block string) string {
+	idx := strings.Index(content, heading)
+	if idx < 0 {
+		return strings.TrimRight(content, "\n") + "\n" + block
 	}
 
-	// Replace or append Recent Learnings section
-	learningsBlock := sb.String()
-	if strings.Contains(existing, "## Recent Learnings") {
-		// Replace existing section
-		parts := strings.SplitN(existing, "## Recent Learnings", 2)
-		newContent := parts[0] + learningsBlock
-		// Remove old learnings that might come after
-		if idx := strings.Index(newContent, "\n## "); idx > len(parts[0]) {
-			newContent = newContent[:idx] + "\n" + newContent[idx:]
-		}
-		return memStore.WriteLongTerm(newContent)
+	before := content[:idx]
+	rest := content[idx+len(heading):]
+
+	// 找下一个二级标题（跳过 heading 自身）
+	next := -1
+	if k := strings.Index(rest, "\n## "); k >= 0 {
+		next = k
 	}
 
-	// Append to end
-	newContent := strings.TrimRight(existing, "\n") + "\n" + learningsBlock
-	return memStore.WriteLongTerm(newContent)
+	var tail string
+	if next >= 0 {
+		tail = rest[next:]
+	}
+
+	return strings.TrimRight(before, "\n") + "\n" + block + tail
 }
 
 // strTrunc limits a string to maxLen characters.
@@ -296,8 +313,8 @@ func ReflectOnTurn(
 	output, err := runReflection(ctx, provider, model, input, cfg)
 	if err != nil {
 		logger.WarnCF("agent", "Reflection failed", map[string]any{
-			"turn_id":  turnID,
-			"error":    err.Error(),
+			"turn_id": turnID,
+			"error":   err.Error(),
 		})
 		return
 	}

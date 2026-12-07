@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -349,6 +350,36 @@ func (e *Engine) CompactUntilUnder(ctx context.Context, sessionKey string, budge
 
 	e.initCompactionOnce()
 	return e.compaction.CompactUntilUnder(ctx, conv.ConversationID, budget)
+}
+
+// CompactUntilUnderLimited is CompactUntilUnder with an explicit round cap and
+// wall-clock bound. The request path runs a couple of rounds inline; whatever
+// is left over continues in the background.
+func (e *Engine) CompactUntilUnderLimited(
+	ctx context.Context, sessionKey string, budget int, maxRounds int, timeout time.Duration,
+) (*CompactResult, error) {
+	if e.shouldIgnoreSession(sessionKey) || e.isStatelessSession(sessionKey) {
+		return &CompactResult{}, nil
+	}
+
+	conv, err := e.store.GetOrCreateConversation(ctx, sessionKey)
+	if err != nil {
+		return nil, fmt.Errorf("get conversation: %w", err)
+	}
+
+	e.initCompactionOnce()
+	return e.compaction.CompactUntilUnderLimited(ctx, conv.ConversationID, budget, maxRounds, timeout)
+}
+
+// ShutdownContext is cancelled when the engine closes. Background compaction
+// derives its context from it, so a stopping engine stops the work instead of
+// writing summaries into a database that is being closed.
+func (e *Engine) ShutdownContext() context.Context {
+	e.initCompactionOnce()
+	if e.compaction == nil {
+		return context.Background()
+	}
+	return e.compaction.shutdownCtx
 }
 
 // initCompactionOnce lazily initializes the compaction engine.

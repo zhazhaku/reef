@@ -50,6 +50,10 @@ type WebSocketServer struct {
 	// evolutionHub is the server-side evolution engine hub.
 	// When nil (default), gene_submit messages are silently accepted and logged.
 	evolutionHub *evolutionsrv.EvolutionHub
+
+	// traceArchiver 归档完成任务对应的会话文件（P1-A）。
+	// nil = 未配置（REEF_TRACE_SESSION_DIRS 为空），行为与改动前完全一致。
+	traceArchiver *TraceArchiver
 }
 
 // NewWebSocketServer creates a WebSocket acceptor.
@@ -61,6 +65,12 @@ func NewWebSocketServer(registry *Registry, scheduler *Scheduler, token string, 
 		logger:          logger,
 		pendingControls: make(map[string][]reef.Message),
 	}
+}
+
+// SetTraceArchiver 注入会话归档器。nil 表示禁用。
+// 与 SetBoard 一样，必须在连接建立前调用。
+func (s *WebSocketServer) SetTraceArchiver(a *TraceArchiver) {
+	s.traceArchiver = a
 }
 
 // ServeHTTP implements http.Handler for WebSocket upgrade.
@@ -431,15 +441,13 @@ func (s *WebSocketServer) handleMessage(c *Conn, msg reef.Message) {
 				slog.String("error", err.Error()))
 		}
 		if s.board != nil {
-			detail := map[string]any{
-				"execution_time_ms": payload.ExecutionTimeMs,
-				"result_len":        len(result.Text),
-			}
-			if err := s.board.Finish(msg.TaskID, c.id, true, detail); err != nil {
-				s.logger.Warn("board: finish(completed) failed",
-					slog.String("task_id", msg.TaskID),
-					slog.String("error", err.Error()))
-			}
+			detail := s.completedDetail(msg.TaskID, &payload, len(result.Text))
+			s.finishTask(msg.TaskID, c.id, true, detail)
+		}
+		// 会话归档：同步做，但 fail-open —— 失败只 WARN，不影响本分支其它动作。
+		// 放在 Finish 之后：账本先记「任务完成」，再记「过程已归档」。
+		if s.traceArchiver != nil {
+			_ = s.traceArchiver.ArchiveForTask(msg.TaskID, c.id)
 		}
 
 	case reef.MsgTaskFailed:
@@ -467,11 +475,7 @@ func (s *WebSocketServer) handleMessage(c *Conn, msg reef.Message) {
 				"error_type":    payload.ErrorType,
 				"error_message": truncateForLedger(payload.ErrorMessage, 500),
 			}
-			if err := s.board.Finish(msg.TaskID, c.id, false, detail); err != nil {
-				s.logger.Warn("board: finish(failed) failed",
-					slog.String("task_id", msg.TaskID),
-					slog.String("error", err.Error()))
-			}
+			s.finishTask(msg.TaskID, c.id, false, detail)
 		}
 
 	case reef.MsgControlAck:
@@ -633,20 +637,37 @@ func (s *WebSocketServer) BroadcastTaskAvailable(task *reef.Task) {
 //   - gated=true,  done=false → 门没过，调用方必须 break（已重新入队或已升级人工）
 func (s *WebSocketServer) applyTaskGate(taskID, clientID string, payload reef.TaskCompletedPayload) (bool, bool) {
 	task := s.scheduler.GetTask(taskID)
-	if task == nil || !task.GateRequired {
-		return false, false
-	}
-	// 只有本地白板能派生 streak / 写裁决事件；远端白板模式下宁可放行也不卡任务，
-	// 但要留一条 warn，免得「门没生效」被静默吞掉。
-	lb, ok := s.board.(*Board)
-	if !ok {
-		s.logger.Warn("task gate skipped: local board unavailable",
+	if task == nil {
+		// 以前这里和「没声明门控」合在一个分支里静默放行，于是「门没生效」
+		// 和「根本没声明门」在日志上无法区分 —— 排查时只能靠猜。
+		s.logger.Warn("task gate skipped: task not in scheduler index",
 			slog.String("task_id", taskID),
 			slog.String("client_id", clientID))
 		return false, false
 	}
+	if !task.GateRequired {
+		return false, false
+	}
+	// gate 结果必须落账本 —— 这是「机器验门」唯一的证据链。
+	//
+	// 曾经这里有一句 `lb, ok := s.board.(*Board); if !ok { return false, false }`，
+	// 远端白板模式下 s.board 是 *RemoteBoard，断言必然失败，于是：
+	// client 明明跑完了 gate（日志 `task gate executed ok=true`），
+	// server 侧却直接放弃，task_gate_result 一条都写不进去。
+	// 2026-11-27 的端到端验证就是这么卡住的。
+	// 现在 GateResult 进了 BoardClient 接口，远端实现带事件名 fallback。
+	if s.board == nil {
+		s.logger.Warn("task gate skipped: no board configured",
+			slog.String("task_id", taskID),
+			slog.String("client_id", clientID),
+			slog.Bool("client_reported_gate_ok", payload.GateOK))
+		return false, false
+	}
+	// streak / requeue 只有本地白板能派生（要扫本任务历史 gate 事件）。
+	// 远端模式下 GateResult 返回 0,0，即「只记录不重排」。
+	_, isLocal := s.board.(*Board)
 
-	requeue, streak, err := lb.GateResult(taskID, clientID, payload.GateOK, payload.GateFailed, "")
+	requeue, streak, err := s.board.GateResult(taskID, clientID, payload.GateOK, payload.GateFailed, "")
 	if err != nil {
 		s.logger.Warn("board: gate_result failed",
 			slog.String("task_id", taskID),
@@ -658,6 +679,13 @@ func (s *WebSocketServer) applyTaskGate(taskID, clientID string, payload reef.Ta
 			slog.String("client_id", clientID))
 		return true, true
 	}
+	if !isLocal {
+		s.logger.Warn("task gate failed but board is remote: recorded only, no requeue",
+			slog.String("task_id", taskID),
+			slog.String("client_id", clientID),
+			slog.String("failed_ids", payload.GateFailed))
+		return true, true
+	}
 	if requeue && streak < gateStreakEscalateAt {
 		if err := s.scheduler.RequeueExpired(taskID, clientID); err != nil {
 			s.logger.Warn("scheduler: requeue after gate failure failed",
@@ -666,7 +694,9 @@ func (s *WebSocketServer) applyTaskGate(taskID, clientID string, payload reef.Ta
 		}
 		// 账本侧也要放掉租约：否则 claim 表里仍占着这个任务，
 		// 下一次 Claim/派发会被 "already held" 挡住。
-		_ = lb.Release(taskID, clientID, "gate_failed")
+		if lb, ok := s.board.(*Board); ok {
+			_ = lb.Release(taskID, clientID, "gate_failed")
+		}
 		s.logger.Info("task gate failed, requeued",
 			slog.String("task_id", taskID),
 			slog.Int("streak", streak),
@@ -678,4 +708,58 @@ func (s *WebSocketServer) applyTaskGate(taskID, clientID string, payload reef.Ta
 		slog.Int("streak", streak),
 		slog.String("failed_ids", payload.GateFailed))
 	return true, false
+}
+
+// finishTask 记录任务终态。
+//
+// 配置了异步 writer（P3）时只入队就返回；否则同步写白板。
+//
+// 为什么终态必须走这条路：任务完成事件是 P1-A 归档、trace 分析、
+// watcher 推进的共同依据。2026-11-29 实测白板不可达 20 分钟，
+// 期间跑完的任务在账本里一条 task_completed 都没有 —— 它们只活在进程内存里。
+func (s *WebSocketServer) finishTask(taskID, clientID string, success bool, detail map[string]any) {
+	if s.scheduler != nil {
+		if lw := s.scheduler.ledgerWriter(); lw != nil {
+			lw.Enqueue(ledgerJob{
+				Op: "finish", TaskID: taskID, Client: clientID,
+				Success: success, Detail: detail,
+			})
+			return
+		}
+	}
+	if s.board == nil {
+		return
+	}
+	if err := s.board.Finish(taskID, clientID, success, detail); err != nil {
+		s.logger.Warn("board: finish failed",
+			slog.String("task_id", taskID),
+			slog.Bool("success", success),
+			slog.String("error", err.Error()))
+	}
+}
+
+// completedDetail 组装写进账本的 task_completed payload。
+//
+// 抽成独立函数是为了可测：这段逻辑以前内联在 handleMessage 里，
+// 只能靠「重启 server 派探针看账本」来验证，改一行要等一次部署。
+//
+// 两个要点：
+//   - tokens_used 只在 >0 时写，避免给纯脚本任务写 0 污染 EWMA；
+//   - required_role 是从 Scheduler 的**内存 task** 抄的，不是读账本。
+//     task_created 会偶发丢失（2026-12-04 实测 3 条丢 1 条，无 Warn、spool 也为空），
+//     账本里那条 created 本身可能就是丢的那条，所以必须走内存才有冗余意义。
+func (s *WebSocketServer) completedDetail(taskID string, payload *reef.TaskCompletedPayload, resultLen int) map[string]any {
+	detail := map[string]any{
+		"execution_time_ms": payload.ExecutionTimeMs,
+		"result_len":        resultLen,
+	}
+	if payload.TokensUsed > 0 {
+		detail["tokens_used"] = payload.TokensUsed
+	}
+	if s.scheduler != nil {
+		if t := s.scheduler.GetTask(taskID); t != nil && t.RequiredRole != "" {
+			detail["required_role"] = t.RequiredRole
+		}
+	}
+	return detail
 }

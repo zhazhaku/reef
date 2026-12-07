@@ -2,6 +2,7 @@ package seahorse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -23,6 +24,14 @@ type CompactResult struct {
 	TokensSaved        int      `json:"tokensSaved"`
 	LeafSummaries      int      `json:"leafSummaries"`
 	CondensedSummaries int      `json:"condensedSummaries"`
+
+	// BelowBudget reports whether compaction actually reached the target.
+	// Callers that cannot afford to keep compacting (the request path) need to
+	// know the difference between "done" and "stopped early".
+	BelowBudget bool `json:"belowBudget"`
+	// RemainingTokens is the last measured context size, so a caller can log
+	// how much is left instead of guessing.
+	RemainingTokens int `json:"remainingTokens"`
 }
 
 // NeedsCompaction returns true if context tokens >= ContextThreshold × contextWindow.
@@ -93,45 +102,122 @@ func (e *CompactionEngine) Compact(ctx context.Context, convID int64, input Comp
 }
 
 // CompactUntilUnder aggressively compacts until context is under budget.
+// It is bounded by BOTH a round cap (MaxCompactIterations) and wall-clock time
+// (CompactUntilUnderTimeout). A round cap alone is not a time bound: 20 rounds
+// x ~40s of LLM summarization is 10+ minutes of a blocked turn, which is
+// exactly what used to happen on every context overflow retry.
 func (e *CompactionEngine) CompactUntilUnder(ctx context.Context, convID int64, budget int) (*CompactResult, error) {
-	result := &CompactResult{}
-	prevTokens := 0
-	logger.InfoCF("seahorse", "compact_until_under: start", map[string]any{"conv_id": convID, "budget": budget})
+	return e.compactUntilUnder(ctx, convID, budget, MaxCompactIterations, CompactUntilUnderTimeout)
+}
 
-	for iter := 0; iter < MaxCompactIterations; iter++ {
+// CompactUntilUnderLimited is CompactUntilUnder with explicit round and time
+// bounds. The request path runs a couple of rounds inline and hands the rest
+// to the background.
+func (e *CompactionEngine) CompactUntilUnderLimited(
+	ctx context.Context, convID int64, budget int, maxRounds int, timeout time.Duration,
+) (*CompactResult, error) {
+	if maxRounds <= 0 || maxRounds > MaxCompactIterations {
+		maxRounds = MaxCompactIterations
+	}
+	return e.compactUntilUnder(ctx, convID, budget, maxRounds, timeout)
+}
+
+func (e *CompactionEngine) compactUntilUnder(
+	ctx context.Context, convID int64, budget int, maxRounds int, timeout time.Duration,
+) (*CompactResult, error) {
+	result := &CompactResult{}
+	start := time.Now()
+	deadline := start.Add(timeout)
+	// lastTokens always holds the latest measurement. The old code left
+	// prevTokens at zero on every successful round, so the final warning always
+	// printed "tokens=0" and made the failure look like an empty context.
+	lastTokens := 0
+	rounds := 0
+
+	logger.InfoCF("seahorse", "compact_until_under: start", map[string]any{
+		"conv_id":    convID,
+		"budget":     budget,
+		"max_rounds": maxRounds,
+		"timeout_ms": timeout.Milliseconds(),
+	})
+
+	for rounds < maxRounds {
+		if ctx.Err() != nil {
+			logger.WarnCF("seahorse", "compact_until_under: aborted, ctx cancelled", map[string]any{
+				"conv_id": convID, "rounds": rounds, "tokens": lastTokens,
+			})
+			break
+		}
+		if !time.Now().Before(deadline) {
+			logger.WarnCF("seahorse", "compact_until_under: timeout", map[string]any{
+				"conv_id":    convID,
+				"budget":     budget,
+				"rounds":     rounds,
+				"tokens":     lastTokens,
+				"elapsed_ms": time.Since(start).Milliseconds(),
+			})
+			break
+		}
+
 		tokens, err := e.store.GetContextTokenCount(ctx, convID)
 		if err != nil {
 			return result, fmt.Errorf("get tokens: %w", err)
 		}
+		lastTokens = tokens
 		if tokens <= budget {
+			result.BelowBudget = true
+			result.RemainingTokens = tokens
 			logger.InfoCF("seahorse", "compact_until_under: done", map[string]any{
-				"conv_id":   convID,
-				"budget":    budget,
-				"tokens":    tokens,
-				"leaf":      result.LeafSummaries,
-				"condensed": result.CondensedSummaries,
+				"conv_id":    convID,
+				"budget":     budget,
+				"tokens":     tokens,
+				"rounds":     rounds,
+				"leaf":       result.LeafSummaries,
+				"condensed":  result.CondensedSummaries,
+				"elapsed_ms": time.Since(start).Milliseconds(),
 			})
 			return result, nil
 		}
 
-		// Try leaf first
-		summaryID, err := e.compactLeaf(ctx, convID, true)
+		// Bound each round by the same deadline so one slow summary call cannot
+		// stretch past it. Hitting the deadline inside a round is expected, not
+		// a failure: keep whatever progress was made and report what is left.
+		roundCtx, cancel := context.WithDeadline(ctx, deadline)
+		summaryID, err := e.compactLeaf(roundCtx, convID, true)
+		cancel()
 		if err != nil {
+			if isDeadlineAbort(ctx, err) {
+				logger.WarnCF("seahorse", "compact_until_under: round aborted at deadline", map[string]any{
+					"conv_id": convID, "rounds": rounds, "tokens": lastTokens, "error": err.Error(),
+				})
+				break
+			}
 			return result, err
 		}
+		rounds++
 		if summaryID != nil {
 			result.SummariesCreated = append(result.SummariesCreated, *summaryID)
 			result.LeafSummaries++
 			logger.InfoCF("seahorse", "compact_until_under: leaf", map[string]any{
 				"conv_id":    convID,
 				"summary_id": *summaryID,
+				"round":      rounds,
+				"tokens":     lastTokens,
 			})
 			continue
 		}
 
 		// Try condensed with forced fanout
-		condensedID, err := e.compactCondensed(ctx, convID)
+		roundCtx, cancel = context.WithDeadline(ctx, deadline)
+		condensedID, err := e.compactCondensed(roundCtx, convID)
+		cancel()
 		if err != nil {
+			if isDeadlineAbort(ctx, err) {
+				logger.WarnCF("seahorse", "compact_until_under: round aborted at deadline", map[string]any{
+					"conv_id": convID, "rounds": rounds, "tokens": lastTokens, "error": err.Error(),
+				})
+				break
+			}
 			return result, err
 		}
 		if condensedID != nil {
@@ -140,30 +226,52 @@ func (e *CompactionEngine) CompactUntilUnder(ctx context.Context, convID int64, 
 			logger.InfoCF("seahorse", "compact_until_under: condensed", map[string]any{
 				"conv_id":    convID,
 				"summary_id": *condensedID,
+				"round":      rounds,
+				"tokens":     lastTokens,
 			})
 			continue
 		}
 
-		// No progress
-		newTokens, _ := e.store.GetContextTokenCount(ctx, convID)
-		if newTokens >= prevTokens {
+		// Neither leaf nor condensed produced anything. Confirm there is really
+		// no progress before giving up.
+		newTokens, err := e.store.GetContextTokenCount(ctx, convID)
+		if err != nil {
+			return result, fmt.Errorf("get tokens after compact: %w", err)
+		}
+		lastTokens = newTokens
+		if newTokens >= tokens {
 			logger.WarnCF("seahorse", "compact_until_under: no progress", map[string]any{
 				"conv_id": convID,
+				"budget":  budget,
 				"tokens":  newTokens,
+				"rounds":  rounds,
 			})
+			result.RemainingTokens = newTokens
 			return result, nil
 		}
-		prevTokens = newTokens
 	}
 
-	// Safety cap exceeded — see MaxCompactIterations doc for rationale.
-	logger.WarnCF("seahorse", "compact_until_under: exceeded max iterations", map[string]any{
-		"conv_id":    convID,
-		"budget":     budget,
-		"iterations": MaxCompactIterations,
-		"tokens":     prevTokens,
-	})
+	result.RemainingTokens = lastTokens
+	if lastTokens > budget {
+		logger.WarnCF("seahorse", "compact_until_under: stopped above budget", map[string]any{
+			"conv_id":    convID,
+			"budget":     budget,
+			"tokens":     lastTokens,
+			"rounds":     rounds,
+			"max_rounds": maxRounds,
+			"elapsed_ms": time.Since(start).Milliseconds(),
+		})
+	}
 	return result, nil
+}
+
+// isDeadlineAbort reports whether err was caused by the compaction deadline or
+// by the caller's context going away — both mean "stop here", not "fail".
+func isDeadlineAbort(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // compactLeaf compresses the oldest contiguous message chunk into a leaf summary.

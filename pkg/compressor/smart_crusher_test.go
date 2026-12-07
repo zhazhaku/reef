@@ -21,8 +21,11 @@ func TestSmartCrusherRegister(t *testing.T) {
 		t.Fatal("NewSmartCrusher() returned nil")
 	}
 
-	// Register with the global registry
-	Register("smart_crusher", sc)
+	// Register with the global registry. init() already registers this in
+	// production builds; double registration panics by design.
+	if Get("smart_crusher") == nil {
+		Register("smart_crusher", sc)
+	}
 
 	got := Get("smart_crusher")
 	if got == nil {

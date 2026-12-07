@@ -25,6 +25,15 @@ import (
 	"github.com/zhazhaku/reef/pkg/reef"
 )
 
+// GateUnreachablePrefix 标记「没问到白板」，与「白板明确拒绝」区分开。
+//
+// 为什么需要这个区分（P1 改动的核心）：
+//   - 明确拒绝：结论可以缓存（带 TTL），同一轮派发里不必反复问
+//   - 不可达：结论绝不能缓存，否则白板恢复后仍会拿旧结论拦任务
+//
+// 两边共用同一个常量，避免字符串字面量在 scheduler 与 board_client 之间漂移。
+const GateUnreachablePrefix = "board unreachable: "
+
 // BoardClient 是 server 对白板的全部依赖面。
 type BoardClient interface {
 	// Claim 原子认领。ok=false 且 holder 非空表示已被别人持有（正常结果，不是错误）。
@@ -47,6 +56,17 @@ type BoardClient interface {
 	// AgentHeartbeat 只更新内存状态（last_seen/active_tasks/load），不写账本。
 	// 失败只记日志：丢一次心跳不影响正确性，30 秒后还有下一次。
 	AgentHeartbeat(agentID string, activeTasks []string, load int)
+
+	// GateResult 记录一次任务级 gate 的执行结果，写 task_gate_result 账本事件。
+	//
+	// 远端实现必须做事件名 fallback：远端白板的白名单可能还没放 task_ 前缀
+	// （那正是防止伪造状态机的设计），此时退到 trace_gate_result ——
+	// trace_ 语义是「痕迹/观测」，与状态机无关，暂挂成立。
+	// 两种名字读侧都要认（见 board.Board.gateFailureStreak 的筛选）。
+	//
+	// 返回的 requeue/streak 只在本地实现有意义；远端返回 0,0，由调用方决定是否退化。
+	GateResult(taskID, clientID string, ok bool, failedIDs, outputTail string) (requeue bool, streak int, err error)
+
 	// Close 释放资源。
 	Close() error
 }
@@ -316,9 +336,53 @@ func (r *RemoteBoard) GateAdmitted(taskID string) (bool, string) {
 		r.logger.Warn("remote board unreachable, denying dispatch (fail-closed)",
 			slog.String("task_id", taskID),
 			slog.String("error", err.Error()))
-		return false, "board unreachable: " + err.Error()
+		return false, GateUnreachablePrefix + err.Error()
 	}
 	return out.Admitted, out.Reason
+}
+
+// RecordEvent 把一条任意类型的事件写进远端账本。
+//
+// 为什么需要它：BoardClient 接口里只有类型化的方法（RecordTaskCreated / GateResult /
+// RecordTraceArchived 等），但 trace_* 、dream_* 这类观测事件是动态的，不可能为每个
+// 事件名都加一个方法。这个方法是 /api/v2/board/record 的薄包装。
+//
+// 注意：白板侧的白名单仍然生效 —— 只有 flow_* / trace_* / agent_woken / wake_failed
+// 会被接受，其他类型返回 ok=false。调用方要把这个当失败处理（会进 spool 重试），
+// 否则事件会静默消失。
+func (r *RemoteBoard) RecordEvent(evType, taskID, clientID, actor string, payload map[string]any) error {
+	if evType == "" {
+		return fmt.Errorf("remote board: event type is required")
+	}
+	body := map[string]any{
+		"type": evType,
+	}
+	if taskID != "" {
+		body["task_id"] = taskID
+	}
+	if clientID != "" {
+		body["client_id"] = clientID
+	}
+	if actor != "" {
+		body["actor"] = actor
+	}
+	if payload != nil {
+		body["payload"] = payload
+	}
+	var out struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := r.postJSON("/api/v2/board/record", body, &out); err != nil {
+		return err
+	}
+	if !out.OK {
+		if out.Error == "" {
+			out.Error = "unknown error"
+		}
+		return fmt.Errorf("remote board record: %s", out.Error)
+	}
+	return nil
 }
 
 // RecordTaskCreated 把任务创建事实（含 gate 声明）转给白板。
@@ -339,6 +403,20 @@ func (r *RemoteBoard) RecordTaskCreated(t *reef.Task) error {
 		// 依赖必须跟着过线。远端模式下属一漏这里，独立 board 上的任务就
 		// 永远没有 dependencies，依赖门在多 server 部署下等于没装。
 		"dependencies": t.Dependencies,
+		// 派发匹配 + 预算分组维度（记忆融合 P3）。
+		//
+		// 这几个字段原先不过线，注释写的理由是「属于本地调度信息，账本只是留痕」。
+		// 那个判断在 P3 之前是对的，但 P3 让 required_role 变成了**判定依据** ——
+		// 预算建议表按「同类任务」分组算 EWMA，「同类」的定义就是 role + skills。
+		// 实测后果：账本里 149 条 task_created 的 required_role 全为空、
+		// instruction_len 恒为 0，建议表只能把所有任务塞进「(未声明)」。
+		// instruction 全文不过线，只传长度（P3 的退化分组维度）
+		"instruction_len": len(t.Instruction),
+		"required_role":   t.RequiredRole,
+		"required_skills": t.RequiredSkills,
+		"priority":        t.Priority,
+		"budget_tokens":   t.BudgetTokens,
+		"max_rounds":      t.MaxRounds,
 	}
 	var out struct {
 		OK    bool   `json:"ok"`
@@ -396,4 +474,59 @@ func (r *RemoteBoard) AgentHeartbeat(agentID string, activeTasks []string, load 
 			slog.String("agent_id", agentID),
 			slog.String("error", err.Error()))
 	}
+}
+
+// GateResult 把任务级 gate 结果写到远端白板。
+//
+// 为什么必须补这一条：a13 之前 applyTaskGate 里有一句类型断言
+//
+//	lb, ok := s.board.(*Board); if !ok { return false, false }
+//
+// 远端模式下 s.board 是 *RemoteBoard，断言必然失败 —— 于是 client 明明
+// 跑完了 gate（日志里有 `task gate executed ok=true`），server 侧却直接放弃，
+// task_gate_result 一条都写不进去。2026-11-27 的端到端验证就是这么卡住的。
+//
+// 事件名 fallback：远端白名单可能只认 flow_*/trace_*。先试 task_gate_result，
+// 被白名单拒绝再退到 trace_gate_result。两种名字读侧都认。
+//
+// requeue/streak 在远端一律返回 0：streak 要扫本任务的历史 gate 事件才能算，
+// 那是白板侧的职责。远端模式下调用方应退化为「只记录不重排」，并留 warn。
+func (r *RemoteBoard) GateResult(taskID, clientID string, ok bool, failedIDs, outputTail string) (bool, int, error) {
+	if taskID == "" {
+		return false, 0, fmt.Errorf("remote board: taskID is required")
+	}
+	if len(outputTail) > 2000 {
+		outputTail = outputTail[len(outputTail)-2000:]
+	}
+
+	var lastErr error
+	for _, evType := range []string{"task_gate_result", "trace_gate_result"} {
+		body := map[string]any{
+			"type":    evType,
+			"task_id": taskID,
+			"actor":   clientID,
+			"payload": map[string]any{
+				"client_id":   clientID,
+				"ok":          ok,
+				"failed_ids":  failedIDs,
+				"output_tail": outputTail,
+			},
+		}
+		var out struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := r.postJSON("/api/v2/board/record", body, &out); err != nil {
+			return false, 0, err
+		}
+		if out.OK {
+			return false, 0, nil
+		}
+		lastErr = fmt.Errorf("remote board: gate result rejected: %s", out.Error)
+		if !strings.Contains(out.Error, "event types are accepted") {
+			// 不是白名单问题，换名字也没用
+			return false, 0, lastErr
+		}
+	}
+	return false, 0, lastErr
 }

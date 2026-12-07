@@ -20,7 +20,12 @@ func TestCodeCompressorRegister(t *testing.T) {
 		t.Fatal("NewCodeCompressor() returned nil")
 	}
 
-	Register("code_compressor", cc)
+	// init() already registers this in production builds. Registering twice
+	// panics by design, so keep the test idempotent while still exercising the
+	// Register path when the name is absent.
+	if Get("code_compressor") == nil {
+		Register("code_compressor", cc)
+	}
 
 	got := Get("code_compressor")
 	if got == nil {

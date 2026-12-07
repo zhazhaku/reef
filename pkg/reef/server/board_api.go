@@ -59,6 +59,15 @@ func (a *AdminServer) boardRoutes(mux *http.ServeMux) {
 			path := p
 			mux.HandleFunc(path, a.authMiddleware(func(w http.ResponseWriter, r *http.Request) {
 				proxy.ServeHTTP(w, r)
+				// 远端白板模式下，审批事件写进了远端账本，但本地调度器毫不知情 ——
+				// 于是出现「批准了却永远不派发，必须再提交一个任务才会动」。
+				// 这里补一次派发扫描：approve 是人的动作，派发是机器的动作，
+				// 两者不能靠「恰好有人又提交了任务」来串联。
+				// 只在 POST 且路径是 gate/approve 时触发；TryDispatch 本身幂等、空扫代价极小。
+				if a.scheduler != nil && r.Method == http.MethodPost &&
+					path == "/api/v2/board/gate/approve" {
+					go a.scheduler.TryDispatch()
+				}
 			}))
 		}
 		return

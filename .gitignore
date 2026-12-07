@@ -98,3 +98,8 @@ node_modules/
 # Vite/TS 增量缓存
 .vite/
 *.tsbuildinfo
+
+# 构建产物二进制（不入库）
+/ledgerfix
+/reef.new
+/reef

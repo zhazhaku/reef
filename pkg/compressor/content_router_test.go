@@ -152,6 +152,16 @@ func TestDetectContentType(t *testing.T) {
 	}{
 		{"json object", []byte(`{"a":1}`), "application/json"},
 		{"json array", []byte(`[1,2,3]`), "application/json"},
+		{"json with surrounding whitespace", []byte("  \n{\"a\":1}\n  "), "application/json"},
+		{"empty json array", []byte("[]"), "application/json"},
+
+		// Leading bracket but NOT JSON — these are the payload shapes that
+		// used to be misrouted to SmartCrusher and failed every ingest.
+		{"tool_use marker", []byte(`[tool_use: reef_execute, args={"command":"ls"}]`), "text/plain"},
+		{"sandboxed marker", []byte(`[Sandboxed: 2511 chars total. Use short_grep to search past tool outputs]`), "text/plain"},
+		{"truncated marker", []byte(`[output truncated: 2036->2000 chars; use short_expand]`), "text/plain"},
+		{"malformed json", []byte(`{"a": }`), "text/plain"},
+
 		{"code block", []byte("```\nfunc x() {}\n```\n"), "text/code"},
 		{"code def", []byte("def hello():\n    pass\n"), "text/code"},
 		{"plain text", []byte("hello world"), "text/plain"},

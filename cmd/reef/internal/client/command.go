@@ -139,6 +139,16 @@ func runClient(cfg *config.Config, connectorOpts client.ConnectorOptions, debug 
 
 	// Create message bus and AgentLoop
 	msgBus := bus.NewMessageBus()
+
+	// client 模式没有 Channel Manager 消费 outbound：agent 每执行完一个工具都会
+	// PublishOutbound 一条「给用户看」的中间结果，而 bus 的 outbound 缓冲只有 64。
+	// 填满后 publish() 会永久阻塞在 select 上（ctx 不取消、mb.done 不关闭）→
+	// turn 永不返回 → TaskRunner 永不写 task_completed → 整条任务链静默卡死。
+	// 实测：client 启动后约 64 次工具调用即触发，此后 CPU 静止、无子进程、无 LLM 连接。
+	// client 模式本就没有 outbound 接收方（任务结果由 TaskRunner 的返回值上报），
+	// 所以这里起一个 drain goroutine 把这些消息读走。
+	go drainOutbound(ctx, msgBus)
+
 	al := agent.NewAgentLoop(cfg, msgBus, provider)
 
 	// Set Hermes Executor mode
@@ -192,6 +202,52 @@ func runClient(cfg *config.Config, connectorOpts client.ConnectorOptions, debug 
 	return nil
 }
 
+// drainOutbound 消费 client 模式下无人接收的 outbound 消息。
+//
+// 背景：agent 每次工具执行完都会 bus.PublishOutbound 一条「给用户看」的中间结果
+// （pkg/agent/pipeline_execute.go，条件：!Silent && ForUser != "" && SendResponse）。
+// server 模式由 Channel Manager 消费，client 模式没有任何消费者 ——
+// bus 的 outbound 缓冲（defaultBusBufferSize = 64）填满后，publish() 的
+// `case ch <- msg` 永远等不到空位，于是永久阻塞，连带 turn 卡死。
+//
+// client 模式不需要这些消息（任务结果通过 TaskRunner 的返回值上报给 server），
+// 读走丢弃即可。这里只记 debug 日志，便于排查「消息到底有没有产生」。
+func drainOutbound(ctx context.Context, mb *bus.MessageBus) {
+	if mb == nil {
+		return
+	}
+	var drained int
+	for {
+		select {
+		case <-ctx.Done():
+			logger.DebugCF("client", "outbound drain stopped",
+				map[string]any{"drained_total": drained})
+			return
+		case msg := <-mb.OutboundChan():
+			drained++
+			// 第一条用 Info：这是「client 模式确实产生了无人接收的 outbound」的
+			// 唯一外部可见证据 —— 也是判断 drain 是否生效的观测点。
+			// 之后降到 Debug，避免每次工具调用都刷一行。
+			if drained == 1 {
+				logger.InfoCF("client", "outbound drain active (client mode has no consumer; discarding)",
+					map[string]any{
+						"channel":     msg.Channel,
+						"chat_id":     msg.ChatID,
+						"content_len": len(msg.Content),
+					})
+				continue
+			}
+			logger.DebugCF("client", "outbound drained (client mode has no consumer)",
+				map[string]any{
+					"channel":       msg.Channel,
+					"chat_id":       msg.ChatID,
+					"content_len":   len(msg.Content),
+					"drained_total": drained,
+				})
+		}
+	}
+}
+
 // processMessages handles incoming messages from the Reef Server.
 func processMessages(ctx context.Context, cancel context.CancelFunc, connector *client.Connector, runner *client.TaskRunner) {
 	for {
@@ -210,11 +266,16 @@ func processMessages(ctx context.Context, cancel context.CancelFunc, connector *
 					MaxRetries  int    `json:"max_retries"`
 					// 预算随派发下发；0 = 不限额。
 					BudgetTokens int64 `json:"budget_tokens"`
+					// 任务级 gate（判据脚本）。不传就等于不做校验 ——
+					// 这是 11-25 那批 research 任务 gate 全是手工跑的原因。
+					GateRequired bool   `json:"gate_required"`
+					GateScript   string `json:"gate_script"`
 				}
 				if err := msg.DecodePayload(&payload); err != nil {
 					continue
 				}
-				runner.StartTaskBudget(payload.TaskID, payload.Instruction, payload.MaxRetries, payload.BudgetTokens)
+				runner.StartTaskGate(payload.TaskID, payload.Instruction, payload.MaxRetries,
+					payload.BudgetTokens, payload.GateRequired, payload.GateScript)
 
 			case "task_available":
 				// Pull mode: the server could not place this task by itself (no

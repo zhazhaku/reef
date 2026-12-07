@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -31,6 +32,13 @@ type AdminServer struct {
 	// /api/v2/board/* routes forward to the whiteboard service so the UI keeps
 	// working against a single source of truth.
 	boardProxy *RemoteBoard
+
+	// injector / injectSt 是事件驱动唤醒的注入能力（见 agent_inject.go）。
+	// nil 表示未装配 —— 端点返回 503，零行为变化。
+	injector AgentInjector
+	notifier Notifier
+	notifySt *notifyState
+	injectSt *injectState
 }
 
 // NewAdminServer creates an admin HTTP handler.
@@ -55,6 +63,18 @@ func (a *AdminServer) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/skills/reject", a.authMiddleware(a.handleSkillReject))
 	mux.HandleFunc("/admin/clients/shutdown", a.authMiddleware(a.handleClientShutdown))
 	mux.HandleFunc("/admin/tasks/cancel", a.authMiddleware(a.handleTaskCancel))
+	// 事件驱动唤醒（设计见 docs/EVENT_DRIVEN_DESIGN_V1.md）：
+	//   POST /api/v2/agent/inject        —— 注入一条消息并起 turn
+	//   GET  /api/v2/agent/inject/status —— 只读诊断（inflight / 今日次数 / 最近错误）
+	mux.HandleFunc("/api/v2/agent/inject", a.authMiddleware(a.handleAgentInject))
+	mux.HandleFunc("/api/v2/agent/inject/status", a.authMiddleware(a.handleAgentInjectStatus))
+	// 通知端点：把「告诉人」从「让 agent 干活」里拆出来。
+	//   POST /api/v2/agent/notify        —— 投递一段文本，不起 turn
+	//   GET  /api/v2/agent/notify/status —— 只读诊断
+	mux.HandleFunc("/api/v2/agent/notify", a.authMiddleware(a.handleAgentNotify))
+	mux.HandleFunc("/api/v2/agent/notify/status", a.authMiddleware(a.handleAgentNotifyStatus))
+	// P1-A：手动触发一次会话归档（用于补漏与判据 A4 的幂等验证）。
+	mux.HandleFunc("/admin/trace/archive", a.authMiddleware(a.handleTraceArchive))
 	mux.HandleFunc("/tasks", a.authMiddleware(a.handleSubmitTask))
 	// Task whiteboard: append-only ledger + lease/claim state.
 	a.boardRoutes(mux)
@@ -79,6 +99,14 @@ func (a *AdminServer) SetBoard(b *Board) {
 
 // SetBoardProxy makes the admin board routes forward to a remote whiteboard.
 // Used when this server does not own the ledger (multi-server deployment).
+// SetNotifier 装配通知投递器。未装配时 /api/v2/agent/notify 返回 503。
+func (a *AdminServer) SetNotifier(n Notifier) {
+	a.notifier = n
+	if a.notifySt == nil {
+		a.notifySt = newNotifyState()
+	}
+}
+
 func (a *AdminServer) SetBoardProxy(rb *RemoteBoard) {
 	a.boardProxy = rb
 }
@@ -265,6 +293,18 @@ type SubmitTaskRequest struct {
 	MaxRetries     int      `json:"max_retries,omitempty"`
 	TimeoutMs      int64    `json:"timeout_ms,omitempty"`
 	ModelHint      string   `json:"model_hint,omitempty"`
+
+	// 下面四个字段以前只存在于 Task 结构体和派发协议里，但提交接口从不接收，
+	// 于是通过 POST /tasks 建出来的任务永远是 GateRequired=false / BudgetTokens=0。
+	// 账本里 6 条 task_no_gate 和 0 条 task_gate_result 就是这么来的 ——
+	// 门控代码写完了，但没有一条任务能声明门。
+	//
+	// 补齐后：提交时声明 gate，派发时下发脚本，client 跑完回报结果，
+	// server 写 task_gate_result —— 整条链才真正通电。
+	GateRequired bool   `json:"gate_required,omitempty"`
+	GateScript   string `json:"gate_script,omitempty"`
+	BudgetTokens int64  `json:"budget_tokens,omitempty"`
+	MaxRounds    int    `json:"max_rounds,omitempty"`
 }
 
 func (a *AdminServer) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
@@ -301,6 +341,16 @@ func (a *AdminServer) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ModelHint != "" {
 		task.ModelHint = req.ModelHint
+	}
+	if req.GateRequired {
+		task.GateRequired = true
+		task.GateScript = req.GateScript
+	}
+	if req.BudgetTokens > 0 {
+		task.BudgetTokens = req.BudgetTokens
+	}
+	if req.MaxRounds > 0 {
+		task.MaxRounds = req.MaxRounds
 	}
 
 	if err := a.scheduler.Submit(task); err != nil {
@@ -692,4 +742,45 @@ func (a *AdminServer) handleTaskBudget(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"ok": true, "task_id": req.TaskID, "budget_tokens": req.BudgetTokens,
 	})
+}
+
+// handleTraceArchive 手动触发一次会话归档。
+//
+// 为什么需要这个端点：sweeper 每日只跑一次，运维需要能立刻补归档；
+// 判据脚本也需要一个可重复触发的入口来验证幂等（A4）。
+// 未配置归档器时返回 503 而不是 200 —— 让「没开」和「开了但失败」可区分。
+func (a *AdminServer) handleTraceArchive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		TaskID   string `json:"task_id"`
+		ClientID string `json:"client_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.TaskID == "" {
+		http.Error(w, "task_id is required", http.StatusBadRequest)
+		return
+	}
+	if a.wsServer == nil || a.wsServer.traceArchiver == nil {
+		http.Error(w, "trace archive is not configured (set REEF_TRACE_SESSION_DIRS)", http.StatusServiceUnavailable)
+		return
+	}
+	a.wsServer.traceArchiver.ArchiveForTask(req.TaskID, req.ClientID)
+
+	path := a.wsServer.traceArchiver.ArchivePath(req.TaskID)
+	resp := map[string]any{"ok": true, "task_id": req.TaskID, "archive_path": path}
+	if fi, err := os.Stat(path); err == nil {
+		resp["exists"] = true
+		resp["archive_bytes"] = fi.Size()
+		resp["archive_mtime_ms"] = fi.ModTime().UnixMilli()
+	} else {
+		resp["exists"] = false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }

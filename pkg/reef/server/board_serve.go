@@ -111,6 +111,8 @@ func (h *boardHTTP) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var events []ledger.Event
+	scanned := 0
+	truncated := false
 	tipSeq, tipHash := h.board.Ledger().Tip()
 
 	if tid := q.Get("task_id"); tid != "" {
@@ -137,13 +139,47 @@ func (h *boardHTTP) handleEvents(w http.ResponseWriter, r *http.Request) {
 		if from > 0 {
 			from = from + 1 // since 是"已经见过的最后一条"，从下一条开始
 		}
-		evs, err := h.board.Ledger().ReadRange(from, from+int64(limit)-1)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		for _, ev := range evs {
-			events = append(events, ev)
+
+		include := splitCSV(q.Get("type"))
+		exclude := splitCSV(q.Get("exclude"))
+		if len(include) == 0 && len(exclude) == 0 {
+			// 无过滤：保持原路径，一次 ReadRange 取 from 起 limit 条，
+			// 不做多余扫描（这是热路径，心跳轮询都走这里）。
+			evs, err := h.board.Ledger().ReadRange(from, from+int64(limit))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			events = append(events, evs...)
+		} else {
+			// 有过滤：必须扫一个更大的窗口再筛。若只读 limit 条，
+			// 「最近 N 条 flow_ 事件」会被占 99.9% 的 task_lease_renewed
+			// 挤满，永远取不到目标类型 —— 这正是 task-1-mx22e0jq 查询
+			// 超时的根因（type 参数在这个分支被完全丢弃）。
+			scanMax, _ := strconv.Atoi(q.Get("scan_max"))
+			if scanMax <= 0 || scanMax > 200000 {
+				scanMax = 20000
+			}
+			evs, err := h.board.Ledger().ReadRange(from, from+int64(scanMax))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			scanned = len(evs)
+			for _, ev := range evs {
+				if !matchEventType(ev.Type, include, exclude) {
+					continue
+				}
+				events = append(events, ev)
+				if len(events) >= limit {
+					truncated = true
+					break
+				}
+			}
+			// 扫满了窗口但没凑够 limit：说明窗口外可能还有匹配项
+			if len(events) < limit && scanned >= scanMax {
+				truncated = true
+			}
 		}
 	}
 	if events == nil {
@@ -151,11 +187,47 @@ func (h *boardHTTP) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeBoardJSON(w, map[string]any{
-		"events":   events,
-		"count":    len(events),
-		"tip_seq":  tipSeq,
-		"tip_hash": tipHash,
+		"events":    events,
+		"count":     len(events),
+		"scanned":   scanned,
+		"truncated": truncated,
+		"tip_seq":   tipSeq,
+		"tip_hash":  tipHash,
 	})
+}
+
+// splitCSV 把 "a,b,c" 拆成 ["a","b","c"]，忽略空白项。空串返回 nil。
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// matchEventType 判断事件类型是否落进 include/exclude 集合。
+// include 为空表示"不限定"，exclude 优先级高于 include。
+func matchEventType(typ string, include, exclude []string) bool {
+	for _, e := range exclude {
+		if typ == e {
+			return false
+		}
+	}
+	if len(include) == 0 {
+		return true
+	}
+	for _, i := range include {
+		if typ == i {
+			return true
+		}
+	}
+	return false
 }
 
 // GET /api/v2/board/verify
@@ -469,6 +541,14 @@ func (h *boardHTTP) handleTaskCreated(w http.ResponseWriter, r *http.Request) {
 		GateRequired bool     `json:"gate_required"`
 		GateScript   string   `json:"gate_script"`
 		Dependencies []string `json:"dependencies"`
+		// 派发匹配 + 预算分组维度（P3）：原先只有上面 4 个字段过线，
+		// 导致账本里 required_role 恒空、instruction_len 恒 0。
+		InstructionLen int      `json:"instruction_len"`
+		RequiredRole   string   `json:"required_role"`
+		RequiredSkills []string `json:"required_skills"`
+		Priority       int      `json:"priority"`
+		BudgetTokens   int64    `json:"budget_tokens"`
+		MaxRounds      int      `json:"max_rounds"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
@@ -478,14 +558,20 @@ func (h *boardHTTP) handleTaskCreated(w http.ResponseWriter, r *http.Request) {
 		writeBoardJSON(w, map[string]any{"ok": false, "error": "task_id is required"})
 		return
 	}
-	// 只带判定需要的字段：instruction/priority 属于本地调度信息，
-	// 账本里这两个字段只是留痕，远端创建时缺失不影响任何判定。
+	// instruction 全文不过线（体积大且无判定用途），但 instruction_len 要留痕：
+	// 它是「任务规模」的粗略代理，P3 建议表在 role 缺失时可退化成按长度分桶。
 	// dependencies 例外 —— 它是 GateAdmitted 的判据来源，缺了整个依赖门失效。
 	t := &reef.Task{
-		ID:           req.TaskID,
-		GateRequired: req.GateRequired,
-		GateScript:   req.GateScript,
-		Dependencies: req.Dependencies,
+		ID:             req.TaskID,
+		GateRequired:   req.GateRequired,
+		GateScript:     req.GateScript,
+		Dependencies:   req.Dependencies,
+		InstructionLen: req.InstructionLen,
+		RequiredRole:   req.RequiredRole,
+		RequiredSkills: req.RequiredSkills,
+		Priority:       req.Priority,
+		BudgetTokens:   req.BudgetTokens,
+		MaxRounds:      req.MaxRounds,
 	}
 	if err := h.board.RecordTaskCreated(t); err != nil {
 		writeBoardJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -866,10 +952,17 @@ func (h *boardHTTP) handleRecord(w http.ResponseWriter, r *http.Request) {
 		writeBoardJSON(w, map[string]any{"ok": false, "error": "type is required"})
 		return
 	}
-	if !strings.HasPrefix(req.Type, "flow_") {
+	// 白名单：flow_*（画布）、trace_*（会话归档 P1-A / 运维留痕 / 空转检测 P2-B）、
+	// dream_*（dreaming 裁决 P2-C）、agent_woken / wake_failed（事件驱动唤醒的审计 A1）。
+	// 为什么是显式枚举而不是任意 type：POST task_completed 就能绕开状态机伪造完成，
+	// 所以外部可写的事件类型必须逐个列出来。
+	// 后三类都是纯观察/裁决类事件，不参与任务状态机推导，因此与 flow_* 同级开放。
+	if !strings.HasPrefix(req.Type, "flow_") && !strings.HasPrefix(req.Type, "trace_") &&
+		!strings.HasPrefix(req.Type, "dream_") &&
+		req.Type != "agent_woken" && req.Type != "wake_failed" {
 		writeBoardJSON(w, map[string]any{
 			"ok":    false,
-			"error": "only flow_* event types are accepted here (got \"" + req.Type + "\")",
+			"error": "only flow_*/trace_*/dream_*/agent_woken/wake_failed event types are accepted here (got \"" + req.Type + "\")",
 		})
 		return
 	}

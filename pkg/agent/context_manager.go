@@ -48,6 +48,12 @@ type CompactRequest struct {
 	SessionKey string                // session identifier
 	Reason     ContextCompressReason // proactive_budget | llm_retry | summarize
 	Budget     int                   // context window budget (used for retry aggressive compaction)
+
+	// MaxTokens is the space reserved for the model response. Compaction must
+	// aim at Budget-MaxTokens, not at Budget: the assembler reserves the same
+	// space, so compacting only down to Budget still overflows on the next
+	// assemble. Zero means "no reservation" (aim at Budget).
+	MaxTokens int
 }
 
 // IngestRequest is the input to Ingest.

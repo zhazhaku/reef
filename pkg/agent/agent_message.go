@@ -40,9 +40,23 @@ func (al *AgentLoop) ProcessDirect(
 	return al.ProcessDirectWithChannel(ctx, content, sessionKey, "cli", "direct")
 }
 
+// ProcessDirectWithChannel 保持旧签名：senderID 固定为 "cron"。
+// 这是历史行为，cron 和 heartbeat 都靠它。
 func (al *AgentLoop) ProcessDirectWithChannel(
 	ctx context.Context,
 	content, sessionKey, channel, chatID string,
+) (string, error) {
+	return al.ProcessDirectWithSender(ctx, content, sessionKey, channel, chatID, "cron")
+}
+
+// ProcessDirectWithSender 是 ProcessDirectWithChannel 的显式 sender 版本。
+//
+// 为什么要这个：注入的消息以前一律落成 SenderID="cron"，
+// 事后查审计分不清「定时任务触发」和「事件驱动触发」—— 两者都显示 cron。
+// watcher 注入时传 "reef-watcher"，审计上就能一眼区分。
+func (al *AgentLoop) ProcessDirectWithSender(
+	ctx context.Context,
+	content, sessionKey, channel, chatID, senderID string,
 ) (string, error) {
 	if err := al.ensureHooksInitialized(ctx); err != nil {
 		return "", err
@@ -56,13 +70,13 @@ func (al *AgentLoop) ProcessDirectWithChannel(
 			Channel:  channel,
 			ChatID:   chatID,
 			ChatType: "direct",
-			SenderID: "cron",
+			SenderID: senderOr(senderID, "cron"),
 		},
 		Content:    content,
 		SessionKey: sessionKey,
 	}
 
-	response, _, err := al.processMessage(ctx, msg)
+	response, _, err := al.processMessageSending(ctx, msg)
 	return response, err
 }
 
@@ -104,7 +118,10 @@ func (al *AgentLoop) ProcessHeartbeat(
 	return response, err
 }
 
-func (al *AgentLoop) processMessage(ctx context.Context, msg bus.InboundMessage) (string, string, error) {
+// processMessageOpts 是 processMessage 的实际实现。
+// sendResponse=true 时 runAgentLoop 会把最终回复投递到 channel；
+// false 时只返回文本，由调用方决定怎么用。
+func (al *AgentLoop) processMessageOpts(ctx context.Context, msg bus.InboundMessage, sendResponse bool) (string, string, error) {
 	msg = bus.NormalizeInboundMessage(msg)
 
 	// Add message preview to log (show full content for error messages)
@@ -184,7 +201,7 @@ func (al *AgentLoop) processMessage(ctx context.Context, msg bus.InboundMessage)
 		SenderDisplayName:       msg.Sender.DisplayName,
 		DefaultResponse:         defaultResponse,
 		EnableSummary:           true,
-		SendResponse:            false,
+		SendResponse:            sendResponse,
 		AllowInterimPicoPublish: true,
 	}
 
@@ -303,4 +320,29 @@ func (al *AgentLoop) processSystemMessage(
 		SendResponse:    true,
 	})
 	return response, err
+}
+
+// senderOr 给空 sender 兜一个默认值，避免 SenderID 为空串时
+// 下游日志和审计里出现 "sender_id":"" 这种既非人也非系统的记录。
+func senderOr(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+// processMessage 保持历史行为：只返回文本，不投递。
+func (al *AgentLoop) processMessage(ctx context.Context, msg bus.InboundMessage) (string, string, error) {
+	return al.processMessageOpts(ctx, msg, false)
+}
+
+// processMessageSending 起一个 turn 并把最终回复真正发到 channel。
+//
+// 为什么需要它：/api/v2/agent/inject 的目的是「让 agent 说话给人听」。
+// 2026-11-26 验收时发现，注入的 turn 跑完了（agent_woken reply_len=236），
+// 但用户一条消息也没收到 —— 因为 processMessage 里 SendResponse 恒为 false，
+// 回复文本被 return 出来后就丢掉了。飞书上只看到「深度思考」占位卡片、
+// 思考完没有下文，正是这个原因。
+func (al *AgentLoop) processMessageSending(ctx context.Context, msg bus.InboundMessage) (string, string, error) {
+	return al.processMessageOpts(ctx, msg, true)
 }

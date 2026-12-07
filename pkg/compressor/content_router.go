@@ -2,6 +2,7 @@ package compressor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -95,7 +96,8 @@ func (r *ContentRouter) Route(ctx context.Context, content []byte, opts Compress
 // DetectContentType classifies content by examining its structure. It uses
 // simple heuristics (no ML):
 //
-//  1. JSON:  starts with '{' or '[' after trimming whitespace
+//  1. JSON:  starts with '{' or '[' after trimming whitespace AND parses as
+//     valid JSON
 //  2. Code:  contains fenced code blocks (```) or common code keywords
 //  3. Plain: everything else
 func DetectContentType(content []byte) string {
@@ -105,9 +107,22 @@ func DetectContentType(content []byte) string {
 		return "text/plain"
 	}
 
-	// JSON detection: starts with { or [
+	// JSON detection: the leading brace is necessary but NOT sufficient.
+	// Tool output frequently starts with '[' without being JSON, e.g.
+	//   "[tool_use: reef_execute, args={...}]"
+	//   "[Sandboxed: 2511 chars total. Use short_grep ...]"
+	//   "[output truncated: 2036->2000 chars; ...]"
+	// A bare prefix check routed all of those to SmartCrusher, whose
+	// json.Unmarshal then failed on every ingest with
+	//   "smart_crusher: invalid JSON: invalid character ... looking for
+	//    beginning of value"
+	// and the payload was stored verbatim anyway — so the only effect was
+	// log noise. Validate before claiming it is JSON.
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		return "application/json"
+		if json.Valid([]byte(trimmed)) {
+			return "application/json"
+		}
+		// Fall through: a bracketed-but-not-JSON payload is text.
 	}
 
 	// Code detection: fenced code blocks or language keywords

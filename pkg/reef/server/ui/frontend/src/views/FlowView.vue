@@ -26,6 +26,8 @@ interface FlowNode {
   depends_on?: string[]
   note?: string
   seq: number
+  /** 绑定的真实任务（flow_node_bound 事件）；空 = 未派发 */
+  task_id?: string
 }
 
 interface FlowEdge {
@@ -58,6 +60,8 @@ interface FlowsResponse {
 }
 
 const flows = ref<Flow[]>([])
+/** task_id → 派生状态（pending/running/done/failed/cancelled/budget_hold…） */
+const taskStates = ref<Record<string, string>>({})
 const current = ref<Flow | null>(null)
 const selected = ref<FlowNode | null>(null)
 const loading = ref(true)
@@ -211,10 +215,46 @@ function kindLabel(k: string): string {
   )
 }
 
+/** 任务状态 → 展示用的短标签与颜色。没绑任务返回空。 */
+function taskBadge(taskID?: string): { label: string; color: string } | null {
+  if (!taskID) return null
+  const st = taskStates.value[taskID]
+  if (!st) return { label: '未入账', color: '#64748b' }
+  const m: Record<string, { label: string; color: string }> = {
+    done: { label: '✓ 已完成', color: '#22c55e' },
+    running: { label: '● 执行中', color: '#38bdf8' },
+    dispatched: { label: '● 已派发', color: '#38bdf8' },
+    pending: { label: '○ 待执行', color: '#94a3b8' },
+    failed: { label: '✗ 失败', color: '#f87171' },
+    cancelled: { label: '✗ 已取消', color: '#64748b' },
+    budget_hold: { label: '! 预算熔断', color: '#fbbf24' },
+    needs_human: { label: '! 待人决', color: '#fbbf24' },
+    paused: { label: '⏸ 已暂停', color: '#fbbf24' },
+  }
+  return m[st] ?? { label: st, color: '#94a3b8' }
+}
+
 async function load() {
   try {
-    const res = await fetch('/api/v2/board/flows')
+    // 两路并行：flows 给形状与绑定，tasks 给状态。tasks 失败不该让画布打不开，
+    // 所以单独 catch —— 最多是节点不上色，图还在。
+    const [res, tasksRes] = await Promise.all([
+      fetch('/api/v2/board/flows'),
+      fetch('/api/v2/board/tasks').catch(() => null),
+    ])
     const data = (await res.json()) as FlowsResponse
+    if (tasksRes) {
+      try {
+        const td = (await tasksRes.json()) as {
+          tasks?: Array<{ task_id: string; state: string }>
+        }
+        const map: Record<string, string> = {}
+        for (const t of td.tasks ?? []) map[t.task_id] = t.state
+        taskStates.value = map
+      } catch {
+        taskStates.value = {}
+      }
+    }
     if (!data.ok) {
       error.value = data.error ?? '读取画布失败'
       return
@@ -395,6 +435,26 @@ onBeforeUnmount(() => {
             >
               {{ kindLabel(n.kind) }} · {{ n.node_id }}
             </text>
+
+            <!-- 任务状态徽标：绑了任务才画 -->
+            <g v-if="taskBadge(n.task_id)">
+              <circle
+                :cx="n.x + NODE_W - 9"
+                :cy="n.y + 13"
+                r="3.4"
+                :fill="taskBadge(n.task_id)!.color"
+              />
+              <text
+                :x="n.x + NODE_W - 9"
+                :y="n.y + 30"
+                font-size="8.5"
+                text-anchor="middle"
+                :fill="taskBadge(n.task_id)!.color"
+                opacity="0.9"
+              >
+                {{ taskBadge(n.task_id)!.label }}
+              </text>
+            </g>
             <text :x="n.x + 12" :y="n.y + 34" font-size="11.5" fill="#e2e8f0">
               {{ n.title.length > 15 ? n.title.slice(0, 15) + '…' : n.title }}
             </text>
@@ -431,6 +491,23 @@ onBeforeUnmount(() => {
           <h3 class="mb-2 font-medium leading-snug text-white">{{ selected.title }}</h3>
 
           <dl class="space-y-2 text-xs">
+            <div v-if="selected.task_id">
+              <dt class="text-white/40">执行任务</dt>
+              <dd class="font-mono text-white/80">
+                {{ selected.task_id }}
+                <span
+                  v-if="taskBadge(selected.task_id)"
+                  class="ml-1 font-sans"
+                  :style="{ color: taskBadge(selected.task_id)!.color }"
+                >
+                  {{ taskBadge(selected.task_id)!.label }}
+                </span>
+              </dd>
+            </div>
+            <div v-else>
+              <dt class="text-white/40">执行任务</dt>
+              <dd class="text-white/40">未派发（结构节点或待人工）</dd>
+            </div>
             <div v-if="selected.note">
               <dt class="text-white/40">要产出什么</dt>
               <dd class="text-white/80">{{ selected.note }}</dd>

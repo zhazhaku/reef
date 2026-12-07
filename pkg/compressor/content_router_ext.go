@@ -8,7 +8,17 @@
 package compressor
 
 func init() {
-	// Register log and search compressors into the global registry.
+	// Register all compressors that ContentRouter can bind to a content type.
+	//
+	// These two were previously missing from the production registry: only the
+	// test files registered them, so `compressor.Names()` never returned
+	// "smart_crusher" / "code_compressor". That silently disabled the
+	// application/json and text/code branches in newSeahorseContextManager's
+	// name→content-type switch, which is why JSON tool output was stored
+	// verbatim (and reported "no compressor registered for content type
+	// application/json" on every ingest).
 	Register("log_compressor", NewLogCompressor())
 	Register("search_compressor", NewSearchCompressor())
+	Register("smart_crusher", NewSmartCrusher())
+	Register("code_compressor", NewCodeCompressor())
 }

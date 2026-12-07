@@ -1,4 +1,4 @@
-//go:build amd64 || arm64 || riscv64 || mips64 || ppc64
+//go:build amd64 || arm64 || arm || riscv64 || mips64 || ppc64
 
 package feishu
 
@@ -139,7 +139,15 @@ func (c *FeishuChannel) Start(ctx context.Context) error {
 	}
 
 	dispatcher := larkdispatcher.NewEventDispatcher(c.config.VerificationToken.String(), c.config.EncryptKey.String()).
-		OnP2MessageReceiveV1(c.handleMessageReceive)
+		OnP2MessageReceiveV1(c.handleMessageReceive).
+		// 已读回执（im.message.message_read_v1）：零业务价值，但 SDK 对
+		// 「未注册的事件类型」会打印 `event type: ..., not found handler`
+		// 的 Error 级日志 —— 每次用户在飞书里读一条消息就刷一行。
+		// 注册一个空 handler 让 SDK 认为已处理，日志噪音消失。
+		// 不注册成 nil：SDK 的 OnP2MessageReadV1 会 panic（重复注册检查）。
+		OnP2MessageReadV1(func(ctx context.Context, event *larkim.P2MessageReadV1) error {
+			return nil
+		})
 
 	runCtx, cancel := context.WithCancel(ctx)
 

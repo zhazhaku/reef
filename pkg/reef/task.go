@@ -162,6 +162,11 @@ type Task struct {
 	MaxRounds int `json:"max_rounds,omitempty"`
 	// BudgetBy 记录谁设的预算（人 / agent id），仅审计用。
 	BudgetBy string `json:"budget_by,omitempty"`
+	// InstructionLen 只在「远端白板模式」下由调用方填写：instruction 全文不
+	// 过线（体积大且无判定用途），但长度要留痕 —— 它是「任务规模」的粗略代理，
+	// 预算建议表在 required_role 缺失时可退化成按长度分桶。
+	// 本地模式下为空，RecordTaskCreated 会用 len(Instruction) 兜底。
+	InstructionLen int `json:"instruction_len,omitempty"`
 
 	ReplyTo         *ReplyToContext // routing info for result delivery
 	AssignedClient  string

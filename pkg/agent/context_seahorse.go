@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/zhazhaku/reef/pkg/compressor"
 	"github.com/zhazhaku/reef/pkg/logger"
@@ -30,6 +32,13 @@ type seahorseConfig struct {
 	// CompressToolOutput enables lossy compression of tool-role messages via
 	// the compressor package's IngestHook. Defaults to false (no compression).
 	CompressToolOutput bool `json:"compress_tool_output,omitempty"`
+
+	// SummarizeModel optionally overrides the model used for compaction
+	// summaries (leaf/condensed). Summarization is an extraction task, not a
+	// reasoning task, so pointing it at a fast non-thinking model avoids
+	// burning minutes of thinking tokens per leaf chunk. Empty = the agent's
+	// own model (previous behaviour).
+	SummarizeModel string `json:"summarize_model,omitempty"`
 }
 
 // seahorseContextManager adapts seahorse.Engine to agent.ContextManager.
@@ -38,6 +47,12 @@ type seahorseContextManager struct {
 	sessions           session.SessionStore // for startup bootstrap
 	ingestHook         *compressor.IngestHook
 	compressToolOutput bool
+
+	// bgMu guards bgActive, the set of sessions with a background compaction
+	// already running. Without it a retry storm would spawn one goroutine per
+	// overflow, all summarizing the same conversation.
+	bgMu     sync.Mutex
+	bgActive map[string]struct{}
 }
 
 // newSeahorseContextManager creates a seahorse-backed ContextManager.
@@ -59,8 +74,37 @@ func newSeahorseContextManager(cfgRaw json.RawMessage, al *AgentLoop) (ContextMa
 	agent := al.registry.GetDefaultAgent()
 	dbPath := agent.Workspace + "/sessions/seahorse.db"
 
-	// Create CompleteFn from provider
-	completeFn := providerToCompleteFn(agent.Provider, agent.Model)
+	// Create CompleteFn from provider. When summarize_model is configured we
+	// build a dedicated provider so compaction summaries do not run on the
+	// agent's (possibly thinking-heavy) chat model. Falls back to the agent
+	// model on any resolution error, so a typo cannot break compaction.
+	summarizeProvider := agent.Provider
+	summarizeModel := agent.Model
+	if cfg.SummarizeModel != "" {
+		if al.cfg == nil {
+			logger.WarnCF("agent", "seahorse: summarize_model set but config unavailable, using agent model", map[string]any{
+				"summarize_model": cfg.SummarizeModel,
+			})
+		} else if mc, err := al.cfg.GetModelConfig(cfg.SummarizeModel); err != nil {
+			logger.WarnCF("agent", "seahorse: summarize_model not found in model_list, using agent model", map[string]any{
+				"summarize_model": cfg.SummarizeModel,
+				"error":           err.Error(),
+			})
+		} else if sp, sm, err := providers.CreateProviderFromConfig(mc); err != nil {
+			logger.WarnCF("agent", "seahorse: create provider for summarize_model failed, using agent model", map[string]any{
+				"summarize_model": cfg.SummarizeModel,
+				"error":           err.Error(),
+			})
+		} else {
+			summarizeProvider = sp
+			summarizeModel = sm
+			logger.InfoCF("agent", "seahorse: compaction summarizer override", map[string]any{
+				"configured": cfg.SummarizeModel,
+				"model":      summarizeModel,
+			})
+		}
+	}
+	completeFn := providerToCompleteFn(summarizeProvider, summarizeModel)
 
 	// Create engine
 	engine, err := seahorse.NewEngine(seahorse.Config{
@@ -205,16 +249,134 @@ func (m *seahorseContextManager) Compact(ctx context.Context, req *CompactReques
 	// use CompactUntilUnder to guarantee context shrinks below budget.
 	// Plain Compact() treats Budget as advisory only and may skip compression
 	// when its own tokenizer disagrees with our estimate.
-	if req.Budget > 0 && (req.Reason == ContextCompressReasonRetry || req.Reason == ContextCompressReasonProactive) {
-		_, err := m.engine.CompactUntilUnder(ctx, req.SessionKey, req.Budget)
-		return err
+	target := compactTarget(req)
+	if target > 0 && (req.Reason == ContextCompressReasonRetry || req.Reason == ContextCompressReasonProactive) {
+		if req.Reason == ContextCompressReasonRetry {
+			// The user is waiting for a reply here. Two rounds inline covers the
+			// common "slightly over" case; anything beyond that continues off the
+			// request path. Before this, one overflow cost 20 rounds x ~40s = 10+
+			// minutes of silence, and on a context too large to fit it failed and
+			// repeated on the next request.
+			result, err := m.engine.CompactUntilUnderLimited(
+				ctx, req.SessionKey, target,
+				seahorse.CompactUntilUnderSyncRounds, seahorse.CompactUntilUnderTimeout,
+			)
+			if err != nil {
+				return err
+			}
+			if result != nil && !result.BelowBudget {
+				m.startCompactionBackground(req.SessionKey, target)
+			}
+			return nil
+		}
+
+		// Proactive runs before the turn, not while the user waits, so it may use
+		// the full round budget — but still bounded by wall-clock time.
+		result, err := m.engine.CompactUntilUnderLimited(
+			ctx, req.SessionKey, target,
+			seahorse.MaxCompactIterations, seahorse.CompactUntilUnderTimeout,
+		)
+		if err != nil {
+			return err
+		}
+		// Inline budget exhausted (90s wall clock) and still over target:
+		// hand the remainder to the background instead of letting the next
+		// turn pay the same 90s over again. This is the difference between
+		// "one slow turn" and "several consecutive slow turns".
+		if result != nil && !result.BelowBudget {
+			m.startCompactionBackground(req.SessionKey, target)
+		}
+		return nil
 	}
 
+	var budget *int
+	if target > 0 {
+		budget = &target
+	}
 	_, err := m.engine.Compact(ctx, req.SessionKey, seahorse.CompactInput{
 		Force:  req.Reason == ContextCompressReasonRetry,
-		Budget: &req.Budget,
+		Budget: budget,
 	})
 	return err
+}
+
+// compactTarget mirrors the arithmetic used by Assemble, so that "compacted
+// enough" means the same thing on both sides: the assembler reserves room for
+// the response, therefore compaction has to leave that room free too.
+func compactTarget(req *CompactRequest) int {
+	if req == nil || req.Budget <= 0 {
+		return 0
+	}
+	if req.MaxTokens <= 0 {
+		return req.Budget
+	}
+	target := req.Budget - req.MaxTokens
+	if target <= 0 {
+		// MaxTokens >= Budget is a configuration problem; use the same 50%
+		// fallback as Assemble instead of aiming at a negative budget.
+		return req.Budget / 2
+	}
+	return target
+}
+
+// startCompactionBackground continues compaction off the request path. It is
+// bounded by CompactBackgroundDeadline and deduplicated per session, so a retry
+// storm cannot pile up goroutines summarizing the same conversation.
+func (m *seahorseContextManager) startCompactionBackground(sessionKey string, target int) {
+	m.bgMu.Lock()
+	if m.bgActive == nil {
+		m.bgActive = make(map[string]struct{})
+	}
+	if _, running := m.bgActive[sessionKey]; running {
+		m.bgMu.Unlock()
+		return
+	}
+	m.bgActive[sessionKey] = struct{}{}
+	m.bgMu.Unlock()
+
+	go func() {
+		defer func() {
+			m.bgMu.Lock()
+			delete(m.bgActive, sessionKey)
+			m.bgMu.Unlock()
+		}()
+
+		// Derive from shutdownCtx so a stopping engine also stops the work,
+		// instead of writing summaries into a closing database.
+		bgCtx, cancel := context.WithTimeout(m.engine.ShutdownContext(), seahorse.CompactBackgroundDeadline)
+		defer cancel()
+
+		logger.InfoCF("seahorse", "compact_background: start", map[string]any{
+			"session_key": sessionKey,
+			"target":      target,
+			"deadline_ms": seahorse.CompactBackgroundDeadline.Milliseconds(),
+		})
+		started := time.Now()
+		result, err := m.engine.CompactUntilUnderLimited(
+			bgCtx, sessionKey, target,
+			seahorse.MaxCompactIterations, seahorse.CompactBackgroundDeadline,
+		)
+		if err != nil {
+			logger.WarnCF("seahorse", "compact_background: error", map[string]any{
+				"session_key": sessionKey,
+				"elapsed_ms":  time.Since(started).Milliseconds(),
+				"error":       err.Error(),
+			})
+			return
+		}
+		fields := map[string]any{
+			"session_key": sessionKey,
+			"target":      target,
+			"elapsed_ms":  time.Since(started).Milliseconds(),
+		}
+		if result != nil {
+			fields["leaf"] = result.LeafSummaries
+			fields["condensed"] = result.CondensedSummaries
+			fields["below_budget"] = result.BelowBudget
+			fields["remaining_tokens"] = result.RemainingTokens
+		}
+		logger.InfoCF("seahorse", "compact_background: done", fields)
+	}()
 }
 
 // createAndInjectCheckpoint scans recent assistant messages for active
@@ -419,10 +581,10 @@ func (m *seahorseContextManager) Ingest(ctx context.Context, req *IngestRequest)
 			msg.Content = compressPrefix + compressed.Content
 			logger.DebugCF("agent", "seahorse ingest: tool output compressed",
 				map[string]any{
-					"role":           msg.Role,
-					"original_sz":    compressed.OriginalSz,
-					"compressed_sz":  compressed.FinalSz,
-					"ratio":          fmt.Sprintf("%.2f", compressed.Ratio),
+					"role":          msg.Role,
+					"original_sz":   compressed.OriginalSz,
+					"compressed_sz": compressed.FinalSz,
+					"ratio":         fmt.Sprintf("%.2f", compressed.Ratio),
 				})
 		}
 	}

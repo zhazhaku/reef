@@ -9,6 +9,8 @@ import (
 
 	"github.com/zhazhaku/reef/pkg/reef"
 	"github.com/zhazhaku/reef/pkg/reef/evolution"
+	"os/exec"
+	"strings"
 )
 
 // ExecFunc is the user-provided function that executes a task.
@@ -57,7 +59,18 @@ type RunningTask struct {
 	//   - 硬闸的电源（ctx 里挂同一个指针，CallLLM 靠它拒绝/扣费）
 	//   - 软闸的数据源（reportProgress 把 Used() 当累计值上报白板）
 	Budget *reef.Budget
-	mu     sync.Mutex
+
+	// GateRequired / GateScript 是任务级验收脚本（随派发下发）。
+	// 与 agent 侧的 finish_gate 区别：
+	//   finish_gate 管「这个 turn 有没有资格结束」（每轮都跑）
+	//   task gate   管「这个任务的产物够不够格」（只在任务完成时跑一次）
+	GateRequired bool
+	GateScript   string
+	// gate 执行结果，由 runOnce 填，reportCompleted 读
+	GateOK     bool
+	GateFailed string
+
+	mu sync.Mutex
 }
 
 // TaskRunnerOptions configures the runner.
@@ -128,6 +141,17 @@ func (r *TaskRunner) StartTask(taskID, instruction string, maxRetries int) {
 // budgetTokens <= 0 表示不限额：此时 Budget 保持 nil，WithBudget 原样返回
 // ctx，CallLLM 的入口闸/扣费都走「不限额」分支（不做任何比较）。
 func (r *TaskRunner) StartTaskBudget(taskID, instruction string, maxRetries int, budgetTokens int64) {
+	r.StartTaskGate(taskID, instruction, maxRetries, budgetTokens, false, "")
+}
+
+// StartTaskGate 是 StartTaskBudget 的超集：额外接收任务级验收脚本。
+//
+// 为什么要单独开一个方法而不是改签名：StartTaskBudget 已在多处被调用，
+// 改签名会把所有调用点都卷进来；新增方法 + 旧方法委托，改动面最小。
+//
+// gate 的执行时机是「任务成功之后、上报 completed 之前」——
+// 因为判据要看的是这个任务产出的文件，产物没出来跑 gate 没有意义。
+func (r *TaskRunner) StartTaskGate(taskID, instruction string, maxRetries int, budgetTokens int64, gateRequired bool, gateScript string) {
 	if maxRetries <= 0 {
 		maxRetries = r.maxRetries
 	}
@@ -135,10 +159,11 @@ func (r *TaskRunner) StartTaskBudget(taskID, instruction string, maxRetries int,
 	ctx, cancel := context.WithCancel(context.Background())
 	// 预算先建、再挂 ctx：agent 主循环与所有 sub-turn 共用同一个指针，
 	// atomic 计数因此是全局唯一的（多 goroutine 也不会各记各的）。
-	var budget *reef.Budget
-	if budgetTokens > 0 {
-		budget = &reef.Budget{Limit: budgetTokens}
-	}
+	//
+	// 无论是否设限额都要构造：Limit=0 表示「不熔断但记账」。
+	// 旧实现 budgetTokens<=0 时 budget 为 nil，于是不限额任务完全不采集
+	// token 消耗 —— 那是 2026-12-02 做预算建议表时发现的数据空洞。
+	var budget *reef.Budget = &reef.Budget{Limit: budgetTokens}
 	ctx = reef.WithBudget(ctx, budget)
 
 	tc := reef.NewTaskContext(taskID, cancel)
@@ -150,6 +175,9 @@ func (r *TaskRunner) StartTaskBudget(taskID, instruction string, maxRetries int,
 		TaskCtx:     tc,
 		Status:      "running",
 		Budget:      budget,
+
+		GateRequired: gateRequired,
+		GateScript:   gateScript,
 	}
 
 	r.mu.Lock()
@@ -184,6 +212,21 @@ func (r *TaskRunner) runWithRetry(rt *RunningTask, maxRetries int) {
 
 			// Evolution: observe and record success
 			r.recordEvolutionSuccess(rt, result)
+
+			// 任务级 gate：产物出来了才跑，失败就上报 false（server 侧决定重排还是升级）
+			if rt.GateRequired && rt.GateScript != "" {
+				ok, failed, tail := runTaskGate(rt.GateScript)
+				rt.mu.Lock()
+				rt.GateOK = ok
+				rt.GateFailed = failed
+				rt.mu.Unlock()
+				r.logger.Info("task gate executed",
+					"task_id", rt.TaskID,
+					"script", rt.GateScript,
+					"ok", ok,
+					"failed_ids", failed,
+					"output_tail", tail)
+			}
 
 			r.reportCompleted(rt.TaskID, result, record.EndedAt.Sub(record.StartedAt).Milliseconds())
 			return
@@ -325,12 +368,88 @@ func (r *TaskRunner) reportProgress(taskID, status string, percent int, message 
 }
 
 func (r *TaskRunner) reportCompleted(taskID, result string, execTimeMs int64) {
+	// gate 结果从 RunningTask 里取（runOnce 已填）
+	var gateOK bool
+	var gateFailed string
+	var tokensUsed int64
+	r.mu.Lock()
+	if rt, ok := r.tasks[taskID]; ok {
+		rt.mu.Lock()
+		gateOK = rt.GateOK
+		gateFailed = rt.GateFailed
+		rt.mu.Unlock()
+		// 任务级累计消耗（含所有 sub-turn）。Budget 现在总是非 nil，
+		// 所以不限额任务也能上报真实用量 —— 这是预算建议表的数据源。
+		if rt.Budget != nil {
+			tokensUsed = rt.Budget.Used()
+		}
+	}
+	r.mu.Unlock()
+
+	// 任务结束时补一条 progress，把最终累计 token 交给白板。
+	//
+	// 为什么必须有这条：reportProgress 原本只在 started / paused / resumed
+	// 三个时刻调用，而 started 时 tokens 必然还是 0 —— 于是 board 侧的
+	// 预算软闸（95% 预警 / 100% 熔断，board.go 的预算段）从来没有拿到过
+	// 非零的 tokens_used，**实际上从未生效过**。实测 task-7-mx5obdm2 消耗
+	// 5,208 tokens，但账本里 task_progress 的 payload 只有 {"status":"started"}。
+	//
+	// 这条补发同时解决两件事：
+	//   ① 即使 server 还是旧版本（不认识 TaskCompletedPayload.TokensUsed），
+	//      用量也能通过 progress 通道落进账本 —— P3 的数据源不再空
+	//   ② 软闸的 tokens_used 判据终于有输入（它在 progressGap 节流之前判定，
+	//      所以即使这条 progress 被节流丢弃，熔断逻辑照样生效）
+	if tokensUsed > 0 {
+		r.reportProgress(taskID, "running", 100, "")
+	}
+
 	msg, _ := reef.NewMessage(reef.MsgTaskCompleted, taskID, reef.TaskCompletedPayload{
 		TaskID:          taskID,
 		Result:          map[string]any{"text": result},
 		ExecutionTimeMs: execTimeMs,
+		TokensUsed:      tokensUsed,
+		GateOK:          gateOK,
+		GateFailed:      gateFailed,
 	})
 	_ = r.connector.Send(msg)
+}
+
+// runTaskGate 执行任务级验收脚本，返回 (ok, failedIDs, outputTail)。
+//
+// 判据约定（与 .reef/gates/*/check.sh 一致）：
+//
+//	exit 0            → 通过
+//	exit != 0         → 失败，输出里的 `FAIL <id>` 行提供 failed_ids
+//	脚本不存在/超时    → 视为失败（宁可卡住让人看一眼，也不能静默放行）
+//
+// 为什么要 30 秒兜底超时：判据脚本里可能有 curl/ping 之类的网络操作，
+// 隧道抖动时会卡很久，把整个任务的完成上报一起拖住。
+func runTaskGate(script string) (bool, string, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "sh", script)
+	out, err := cmd.CombinedOutput()
+	text := string(out)
+	tail := text
+	if len(tail) > 500 {
+		tail = tail[len(tail)-500:]
+	}
+
+	if err == nil {
+		return true, "", tail
+	}
+
+	ids := make([]string, 0, 4)
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "FAIL ") {
+			if id := strings.TrimSpace(strings.TrimPrefix(line, "FAIL ")); id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return false, strings.Join(ids, ","), tail
 }
 
 func (r *TaskRunner) reportFailed(taskID string, err error, attempts []reef.AttemptRecord) {

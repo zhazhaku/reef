@@ -53,8 +53,10 @@ type Board struct {
 	leaseTTL    time.Duration
 	renewWindow time.Duration
 	progressGap time.Duration // min interval between persisted progress events per task
+	leaseLogGap time.Duration // min interval between persisted lease renewals per task
 
 	lastProgress map[string]int64
+	lastLeaseLog map[string]int64
 	logger       *slog.Logger
 
 	// agents 是每个 agent 的折叠视图（静态信息来自账本，动态状态只在内存）。
@@ -160,6 +162,17 @@ type BoardOptions struct {
 	// ProgressGap throttles persisted task_progress events per task.
 	// Defaults to 30s. Set to -1 to persist every progress event.
 	ProgressGap time.Duration
+	// LeaseLogGap throttles persisted task_lease_renewed events per task.
+	//
+	// Lease renewal is a *state* update driven by the client heartbeat, not a
+	// business event: before this knob existed every heartbeat wrote one lineage
+	// row per active task (~30k lines/day at 7 tasks, 99.96% of the ledger),
+	// which grew the ledger 8.8MB/day and inflated RSS ~11x until the OOM killer
+	// fired. The lease still extends in memory on every renewal; only the
+	// persisted marker is throttled, keeping replay-accurate lease_until within
+	// one gap. Defaults to LeaseTTL/3 (5m with a 15m TTL). Set to -1 to persist
+	// every renewal (legacy behaviour).
+	LeaseLogGap time.Duration
 	Logger      *slog.Logger
 }
 
@@ -182,6 +195,9 @@ func NewBoard(opts BoardOptions) (*Board, error) {
 	if opts.ProgressGap == 0 {
 		opts.ProgressGap = 30 * time.Second
 	}
+	if opts.LeaseLogGap == 0 {
+		opts.LeaseLogGap = opts.LeaseTTL / 3
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
@@ -192,7 +208,9 @@ func NewBoard(opts BoardOptions) (*Board, error) {
 		leaseTTL:     opts.LeaseTTL,
 		renewWindow:  opts.RenewWindow,
 		progressGap:  opts.ProgressGap,
+		leaseLogGap:  opts.LeaseLogGap,
 		lastProgress: make(map[string]int64),
+		lastLeaseLog: make(map[string]int64),
 		logger:       opts.Logger,
 		agents:       make(map[string]*agentRecord),
 		budgets:      make(map[string]int64),
@@ -256,11 +274,25 @@ func (b *Board) replayClaims() (int, error) {
 				LastRenew:  ev.Ts,
 			}
 		case ledger.EvTaskLeaseRenewed:
-			if c, ok := b.claims[ev.TaskID]; ok {
-				leaseUntil, _ := numField(ev.Payload, "lease_until")
-				c.LeaseUntil = int64(leaseUntil)
-				c.LastRenew = ev.Ts
+			c, ok := b.claims[ev.TaskID]
+			if !ok {
+				// 账本里可能缺 task_claimed（那次写入正好赶上白板不可达，
+				// 或文件被截断），但 renew 的存在证明这个任务确实被某个
+				// client 持有过。如果不在这里重建 claim，该 task 永远进不了
+				// b.claims → SweepExpired 遍历不到 → 永远不写
+				// task_lease_expired → FoldTasks 的 state 永远停在 running，
+				// 变成清不掉的僵尸（实测 6 个，最长 9,229 条事件）。
+				c = &Claim{
+					TaskID:    ev.TaskID,
+					ClientID:  ev.ClientID,
+					ClaimedAt: ev.Ts,
+					Attempt:   1,
+				}
+				b.claims[ev.TaskID] = c
 			}
+			leaseUntil, _ := numField(ev.Payload, "lease_until")
+			c.LeaseUntil = int64(leaseUntil)
+			c.LastRenew = ev.Ts
 		case ledger.EvTaskPaused:
 			// 暂停不释放 owner —— 释放了 paused 态就推导不出来。
 			if c, ok := b.claims[ev.TaskID]; ok {
@@ -309,10 +341,29 @@ func (b *Board) replayClaims() (int, error) {
 			delete(b.claims, ev.TaskID)
 		}
 	}
-	// Drop claims whose lease already lapsed while the server was down. They
-	// will be re-dispatched by the normal flow.
+	// Drop claims whose lease already lapsed while the server was down, and
+	// record an expire event for each so FoldTasks converges back to pending.
+	//
+	// ⚠️ 只删不写事件会造成永久僵尸：SweepExpired 遍历的是 b.claims，删掉后
+	// 就再也看不到它；而 FoldTasks 的 last_event 停在 task_lease_renewed，
+	// state 永远 running。实测积了 6 个（task-4-mx0krngy 有 9,229 条事件），
+	// 且因为不在 claims 里，任何 sweeper 都清不掉。
+	// 这也符合本文件的设计原则：先写事件，再从事件推导状态。
 	for id, c := range b.claims {
 		if c.LeaseUntil > 0 && c.LeaseUntil < now {
+			_, _ = b.ledger.Append(ledger.Event{
+				Type:     ledger.EvTaskLeaseExpired,
+				TaskID:   id,
+				ClientID: c.ClientID,
+				Actor:    "server",
+				Payload: map[string]any{
+					"client_id":   c.ClientID,
+					"attempt":     c.Attempt,
+					"lease_until": c.LeaseUntil,
+					"overdue_ms":  now - c.LeaseUntil,
+					"reason":      "lapsed_while_down",
+				},
+			})
 			delete(b.claims, id)
 		}
 	}
@@ -457,17 +508,32 @@ func (b *Board) Renew(taskID, clientID string) (bool, error) {
 		return false, nil
 	}
 	leaseUntil := nextLease(now, cur.LeaseUntil, b.leaseTTL)
-	if _, err := b.ledger.Append(ledger.Event{
-		Type:     ledger.EvTaskLeaseRenewed,
-		TaskID:   taskID,
-		ClientID: clientID,
-		Actor:    clientID,
-		Payload: map[string]any{
-			"lease_until": leaseUntil,
-			"attempt":     cur.Attempt,
-		},
-	}); err != nil {
-		return false, err
+
+	// 心跳驱动的续约是**状态更新**，不是业务事件：内存里每次续约都生效，
+	// 但最多每 leaseLogGap 才落一条账本。这样重启后 replay 恢复的 lease_until
+	// 最多落后一个 gap（默认 LeaseTTL/3），仍留有 2/3 TTL 的余量，不会误判过期。
+	// 不加这层节制时，每个 client 心跳 × 每个活跃任务 = 一行账本，
+	// 实测 31,319 行/天（占账本 99.96%），是 OOM 的根本原因。
+	logDue := true
+	if b.leaseLogGap > 0 {
+		if last, ok := b.lastLeaseLog[taskID]; ok && now-last < b.leaseLogGap.Milliseconds() {
+			logDue = false
+		}
+	}
+	if logDue {
+		if _, err := b.ledger.Append(ledger.Event{
+			Type:     ledger.EvTaskLeaseRenewed,
+			TaskID:   taskID,
+			ClientID: clientID,
+			Actor:    clientID,
+			Payload: map[string]any{
+				"lease_until": leaseUntil,
+				"attempt":     cur.Attempt,
+			},
+		}); err != nil {
+			return false, err
+		}
+		b.lastLeaseLog[taskID] = now
 	}
 	cur.LeaseUntil = leaseUntil
 	cur.LastRenew = now
@@ -661,6 +727,7 @@ func (b *Board) Finish(taskID, clientID string, success bool, detail map[string]
 	}
 	delete(b.claims, taskID)
 	delete(b.lastProgress, taskID)
+	delete(b.lastLeaseLog, taskID)
 	return nil
 }
 
@@ -745,6 +812,7 @@ func (b *Board) SweepExpired(now int64) []string {
 			})
 			delete(b.claims, id)
 			delete(b.lastProgress, id)
+			delete(b.lastLeaseLog, id)
 		}
 	}
 	handler := b.onExpire
@@ -1296,6 +1364,19 @@ func (b *Board) gateFailureStreak(taskID string) int {
 // 为什么需要它：GateAdmitted 的判定完全从账本推导，如果 task_created 不存在，
 // 任何任务都会被判成 "task not found in ledger" 而永远派不出去。
 // 幂等：同一 task 已有 task_created 就直接返回 nil，不重复写。
+// instructionLen 返回任务指令的长度。
+// 远端白板模式下 Instruction 不过线（body 体积），由调用方填 InstructionLen；
+// 本地模式下 Instruction 就在手上，直接量。两者都为 0 时返回 0。
+func instructionLen(t *reef.Task) int {
+	if t == nil {
+		return 0
+	}
+	if n := len(t.Instruction); n > 0 {
+		return n
+	}
+	return t.InstructionLen
+}
+
 func (b *Board) RecordTaskCreated(t *reef.Task) error {
 	if t == nil || t.ID == "" {
 		return fmt.Errorf("board: task is required")
@@ -1304,9 +1385,11 @@ func (b *Board) RecordTaskCreated(t *reef.Task) error {
 		return nil
 	}
 	_, err := b.Record(ledger.EvTaskCreated, t.ID, "", "server", map[string]any{
-		"gate_required":   t.GateRequired,
-		"gate_script":     t.GateScript,
-		"instruction_len": len(t.Instruction),
+		"gate_required": t.GateRequired,
+		"gate_script":   t.GateScript,
+		// instruction 全文不过线（远端模式），但长度要留痕。
+		// 本地模式 InstructionLen 为 0，用 len(Instruction) 兜底。
+		"instruction_len": instructionLen(t),
 		"priority":        t.Priority,
 		// 预算声明进账本：这样重启后能从事件恢复，
 		// 也让人事后能回答「这个任务当初有没有设预算」。
@@ -1316,6 +1399,12 @@ func (b *Board) RecordTaskCreated(t *reef.Task) error {
 		// 依赖必须进账本：GateAdmitted 是从事件流读任务声明的，
 		// 不落账本 = 派发时看不到依赖 = 依赖形同虚设。
 		"dependencies": t.Dependencies,
+		// 派发匹配维度也进账本（记忆融合 P3）：预算建议表要按「同类任务」
+		// 分组，而「同类」最可靠的定义就是 required_role + required_skills。
+		// 没有这两个字段，建议表只能全局取中位数，无法区分
+		// 「研究类任务 4.2 万」和「改一个拼写 2 千」。
+		"required_role":   t.RequiredRole,
+		"required_skills": t.RequiredSkills,
 	})
 	if err == nil {
 		b.mu.Lock()
@@ -1589,6 +1678,7 @@ func (b *Board) Reassign(taskID, fromClient, toClient, by, reason string) (int, 
 		}
 		delete(b.claims, taskID)
 		delete(b.lastProgress, taskID)
+		delete(b.lastLeaseLog, taskID)
 		return attempt, nil
 	}
 
@@ -1648,6 +1738,7 @@ func (b *Board) Cancel(taskID, by, reason string) error {
 	}
 	delete(b.claims, taskID)
 	delete(b.lastProgress, taskID)
+	delete(b.lastLeaseLog, taskID)
 	return nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,14 +24,133 @@ type GateAdmitter interface {
 	RecordTaskCreated(t *reef.Task) error
 }
 
+// gateCacheTTL 是「已被拒绝」这一结论的缓存时长。
+//
+// 为什么不缓存放行结论的过期：gate_approval 是单向的（批准了不会撤销），
+// 所以 admitted=true 一旦成立就一直成立，可以用到任务结束。
+//
+// 拒绝不一样 —— 人可能刚点完 approve，缓存一分钟内的旧拒绝会让人以为按钮没生效。
+// 60 秒足够短到不误导，也足够长到挡住一轮派发里的重复查询。
+const gateCacheTTL = 60 * time.Second
+
+type gateCacheEntry struct {
+	admitted bool
+	reason   string
+	at       time.Time
+}
+
+// gateCache 是 gate 结论的进程内缓存。
+//
+// 存在的直接原因：TryDispatch 对每个 queued 任务都要问一次白板。远端模式下
+// 那是一次 HTTP（实测 50-500ms，WG 抖动时更久）。一轮派发 20 个任务就是
+// 10 秒，而结论几乎不变。
+type gateCache struct {
+	mu  sync.Mutex
+	m   map[string]gateCacheEntry
+	ttl time.Duration
+}
+
+func newGateCache(ttl time.Duration) *gateCache {
+	if ttl <= 0 {
+		ttl = gateCacheTTL
+	}
+	return &gateCache{m: make(map[string]gateCacheEntry), ttl: ttl}
+}
+
+func (c *gateCache) get(taskID string) (gateCacheEntry, bool) {
+	if c == nil {
+		return gateCacheEntry{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.m[taskID]
+	if !ok {
+		return gateCacheEntry{}, false
+	}
+	// 放行结论永不过期；拒绝结论按 TTL 过期，给人工审批留窗口。
+	if !e.admitted && time.Since(e.at) > c.ttl {
+		delete(c.m, taskID)
+		return gateCacheEntry{}, false
+	}
+	return e, true
+}
+
+func (c *gateCache) put(taskID string, admitted bool, reason string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[taskID] = gateCacheEntry{admitted: admitted, reason: reason, at: time.Now()}
+}
+
+// forget 在任务终态时清掉，避免长期运行把无界增长。
+func (c *gateCache) forget(taskID string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.m, taskID)
+}
+
+func (c *gateCache) len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.m)
+}
+
+// gateAdmit 是 GateAdmitter.GateAdmitted 的缓存包装。
+//
+// 🔑 它与原实现的唯一区别：**区分「白板明确拒绝」和「白板不可达」**。
+//
+//	明确拒绝 → 缓存（拒绝带 TTL，放行永久）
+//	不可达   → 不缓存，原样返回 false
+//
+// 后者保证白板一恢复，任务马上能继续；前者保证一轮派发里不重复发 HTTP。
+//
+// 注意：这个函数只负责「问到了什么、怎么记」。至于「要不要问」，由调用方
+// 根据 task.GateRequired 决定 —— gate_required=false 的任务根本不该进这里。
+func (s *Scheduler) gateAdmit(gb GateAdmitter, taskID string) (bool, string) {
+	if e, ok := s.gateCache.get(taskID); ok {
+		return e.admitted, e.reason
+	}
+
+	admitted, reason := gb.GateAdmitted(taskID)
+
+	// 不可达不是结论，是失败。不缓存 —— 否则白板恢复后仍会拿旧结论拦人。
+	if strings.HasPrefix(reason, GateUnreachablePrefix) {
+		return false, reason
+	}
+
+	s.gateCache.put(taskID, admitted, reason)
+	return admitted, reason
+}
+
 type Scheduler struct {
 	registry *Registry
 	queue    Queue
 	logger   *slog.Logger
 
+	// dispatchMu 串行化 TryDispatch。见 TryDispatch 的注释：Peek 到取走之间
+	// 隔着一次 HTTP gate 查询，多个调用点并发进来会互相错位弹出别的任务。
+	dispatchMu sync.Mutex
+
 	// gateBoard 非 nil 时，TryDispatch / ClaimAndDispatch 在挑 client 之前
 	// 先问一句「这个任务允许派发吗」。
 	gateBoard GateAdmitter
+
+	// gateCache 缓存白板给出的 gate 结论，避免同一轮派发里对同一个任务
+	// 反复发 HTTP。**不可达的结论不进缓存** —— 见 gateAdmit。
+	gateCache *gateCache
+
+	// ledger 非 nil 时，创建/完成这类"记账"事件走异步队列（P3）。
+	// 它只在远端白板模式装配 —— 本地 *Board 是纯内存 + 本地文件，写一次是微秒级，
+	// 异步反而把「写完就能读到」这个性质弄丢了。
+	ledger *AsyncLedgerWriter
 
 	mu    sync.RWMutex
 	tasks map[string]*reef.Task
@@ -84,6 +204,7 @@ func NewScheduler(registry *Registry, queue Queue, opts SchedulerOptions) *Sched
 		queue:              queue,
 		logger:             opts.Logger,
 		tasks:              make(map[string]*reef.Task),
+		gateCache:          newGateCache(gateCacheTTL),
 		maxEscalations:     opts.MaxEscalations,
 		webhookURLs:        opts.WebhookURLs,
 		notifyManager:      opts.NotifyManager,
@@ -113,6 +234,41 @@ func (s *Scheduler) gate() GateAdmitter {
 	return s.gateBoard
 }
 
+// SetLedgerWriter 注入异步账本写入器（P3）。
+//
+// 传 nil 表示「记账走同步路径」，与改动前完全一致 —— 本地白板模式就是 nil。
+func (s *Scheduler) SetLedgerWriter(w *AsyncLedgerWriter) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ledger = w
+}
+
+// ledgerWriter 在锁内读一次，避免调用点各自读字段（TryDispatch 不持 s.mu）。
+func (s *Scheduler) ledgerWriter() *AsyncLedgerWriter {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ledger
+}
+
+// recordTaskCreated 把任务创建事实写进账本。
+//
+// 配置了异步 writer 时只入队（毫秒级返回）；否则同步写（本地白板微秒级，够快）。
+//
+// 为什么这一步值得异步：远端模式下它是一次 HTTP，正常 50-500ms、WG 抖动时 12 秒超时。
+// 2026-11-29 实测白板不可达时，任务能跑（P1 生效）但创建事实一条都没落账，
+// 重启后完全无法追溯 —— P3 就是要消掉这个窗口。
+func (s *Scheduler) recordTaskCreated(task *reef.Task) error {
+	if lw := s.ledgerWriter(); lw != nil {
+		lw.Enqueue(ledgerJob{Op: "task_created", TaskID: task.ID, Task: task})
+		return nil
+	}
+	gb := s.gate()
+	if gb == nil {
+		return nil
+	}
+	return gb.RecordTaskCreated(task)
+}
+
 // Submit creates a new task and attempts to schedule it immediately.
 func (s *Scheduler) Submit(task *reef.Task) error {
 	s.mu.Lock()
@@ -126,13 +282,17 @@ func (s *Scheduler) Submit(task *reef.Task) error {
 	}
 
 	// 先把创建事实写进账本：任务级 gate 的准入判断完全依赖 task_created。
-	// 写失败不阻塞入队（否则账本故障会把整个调度也拖死），但要留日志。
-	if gb := s.gate(); gb != nil {
-		if err := gb.RecordTaskCreated(task); err != nil {
-			s.logger.Warn("record task_created failed",
-				slog.String("task_id", task.ID),
-				slog.String("error", err.Error()))
-		}
+	//
+	// 配置了异步 writer 时这里只入队，立刻返回 —— 大文件传输/白板抖动
+	// 都不再让提交等 HTTP。没配时走同步，行为与改动前一致。
+	//
+	// 注意一个可观察的副作用：异步化之后，「刚提交的门控任务」可能在同一轮
+	// TryDispatch 里查不到 task_created，从而被挂起到下一轮。这不是 bug ——
+	// 任务没丢，只是晚几秒派发；换来的是提交路径不再被账本延迟拖住。
+	if err := s.recordTaskCreated(task); err != nil {
+		s.logger.Warn("record task_created failed",
+			slog.String("task_id", task.ID),
+			slog.String("error", err.Error()))
 	}
 
 	if err := s.queue.Enqueue(task); err != nil {
@@ -146,7 +306,17 @@ func (s *Scheduler) Submit(task *reef.Task) error {
 // TryDispatch attempts to match and dispatch the next task from the queue.
 // It scans through queued tasks and dispatches all that can be matched,
 // skipping tasks with no available client (preventing head-of-line blocking).
+//
+// 全程持 dispatchMu：这个函数有 6 个调用点（Submit / 任务完成 / gate approve /
+// reassign / expire / 手动），任何两个并发进来都会出问题 —— 因为 Peek 和
+// 取走之间隔着 gb.GateAdmitted() 这个 HTTP 调用（远端白板要 50-500ms），
+// 窗口里别的 goroutine 完全可能把同一个任务先取走。此时本轮的 Dequeue 会弹出
+// 队列里**另一个**任务，而那个任务从未被派发、也不在 unmatchable 里 → 永久消失。
+// 这解释了「pending 但 queued=0」的现象（2026-11-25 复现两次）。
 func (s *Scheduler) TryDispatch() {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+
 	// Collect tasks that can't be dispatched right now
 	var unmatchable []*reef.Task
 
@@ -164,23 +334,42 @@ func (s *Scheduler) TryDispatch() {
 			}
 		}
 
-		// 任务级 gate 准入：没声明门控 → 留痕放行；声明了但没人审批 → 不派发。
-		// 放在 matchClient 之前，因为「能不能派」比「派给谁」更靠前。
-		if gb := s.gate(); gb != nil {
-			if admitted, reason := gb.GateAdmitted(task.ID); !admitted {
-				_ = s.queue.Dequeue()
-				unmatchable = append(unmatchable, task)
-				s.logger.Debug("tryDispatch: task gate not admitted",
-					slog.String("task_id", task.ID),
-					slog.String("reason", reason))
-				continue
+		// 任务级 gate 准入：只有**声明了门控**的任务才需要问白板。
+		//
+		// 🔑 P1 的关键改动：以前这里无条件调用 gb.GateAdmitted()，而
+		// RemoteBoard 在白板不可达时 fail-closed 返回 false —— 结果是白板一挂，
+		// 连 gate_required=false、根本不需要门控的任务也被一起拦下，整个集群停摆。
+		//
+		// 现在 gate_required=false 的任务完全不碰这个分支：它的派发与白板是否
+		// 可达无关。需要门控的任务仍然 fail-closed（挂起而不是抢跑），但只挂
+		// 它自己，不牵连别人。
+		if task.GateRequired {
+			if gb := s.gate(); gb != nil {
+				if admitted, reason := s.gateAdmit(gb, task.ID); !admitted {
+					// 按 ID 移除而不是 Dequeue()：Dequeue 弹的是堆顶，不保证是这一次
+					// Peek 到的任务；Remove 精确且返回是否真的移除了。
+					if !s.queue.Remove(task.ID) {
+						s.logger.Debug("tryDispatch: task already taken by another path",
+							slog.String("task_id", task.ID))
+						continue
+					}
+					unmatchable = append(unmatchable, task)
+					s.logger.Debug("tryDispatch: task gate not admitted",
+						slog.String("task_id", task.ID),
+						slog.String("reason", reason))
+					continue
+				}
 			}
 		}
 
 		client := s.matchClient(task, excludeID)
 		if client == nil {
 			// Can't match this task right now — remove from queue and hold aside
-			_ = s.queue.Dequeue()
+			if !s.queue.Remove(task.ID) {
+				s.logger.Debug("tryDispatch: task already taken by another path",
+					slog.String("task_id", task.ID))
+				continue
+			}
 			unmatchable = append(unmatchable, task)
 			// Announce it: matchClient only knows role/skills/load, while a
 			// client also knows whether it has the files, whether it caused a
@@ -192,19 +381,75 @@ func (s *Scheduler) TryDispatch() {
 			continue
 		}
 
-		_ = s.queue.Dequeue()
+		if !s.queue.Remove(task.ID) {
+			s.logger.Debug("tryDispatch: task already taken by another path",
+				slog.String("task_id", task.ID))
+			continue
+		}
 
 		if err := s.dispatch(task, client); err != nil {
-			// Dispatch failed — re-enqueue this task and stop
-			_ = s.queue.Enqueue(task)
+			// Dispatch failed — re-enqueue this task and stop.
+			// Enqueue 的错误以前被丢弃，队列满（maxLen）时会静默丢任务。
+			if enqErr := s.queue.Enqueue(task); enqErr != nil {
+				s.logger.Error("tryDispatch: re-enqueue after dispatch failure lost the task",
+					slog.String("task_id", task.ID),
+					slog.String("dispatch_error", err.Error()),
+					slog.String("enqueue_error", enqErr.Error()))
+			}
 			break
 		}
 	}
 
 	// Put unmatchable tasks back into the queue (preserving order)
 	for _, t := range unmatchable {
-		_ = s.queue.Enqueue(t)
+		if err := s.queue.Enqueue(t); err != nil {
+			s.logger.Error("tryDispatch: failed to re-enqueue unmatchable task",
+				slog.String("task_id", t.ID),
+				slog.String("error", err.Error()))
+		}
 	}
+
+	// 自检：Queued 状态的任务必须都在调度队列里。
+	// 必须放在重入队之后 —— 否则 unmatchable 的任务会被误报。
+	s.verifyQueueConsistency()
+}
+
+// verifyQueueConsistency 找出「状态是 Queued、但不在调度队列里」的任务并告警。
+//
+// 为什么需要这一层：2026-11-25 发现过 unmatchable 任务被 Dequeue 顺手弹出后
+// 永久消失（已用 dispatchMu + Remove(taskID) 修掉），但生产上 r12 那次
+// `queued=0 而 load=2/capacity=3` 的成因至今没有完全定位。
+// 既然不能保证它绝不再发生，至少要让它可见 —— 否则任务静默消失，
+// 人只能从「提交了但一直不动」反推，中间隔了多久全凭运气。
+//
+// 只告警，不自动修复：自动把任务塞回队列有重复派发的风险
+// （同一任务可能正在 dispatch 的窗口里），留给日志 + 人工判断更安全。
+// 返回缺失的 task_id 列表，便于单测断言；调用方一般忽略返回值。
+func (s *Scheduler) verifyQueueConsistency() []string {
+	inQueue := make(map[string]struct{}, s.queue.Len())
+	for _, t := range s.queue.Snapshot() {
+		inQueue[t.ID] = struct{}{}
+	}
+
+	missing := make([]string, 0, 4)
+	for _, t := range s.TasksSnapshot() {
+		if t.Status != reef.TaskQueued {
+			continue
+		}
+		if _, ok := inQueue[t.ID]; ok {
+			continue
+		}
+		missing = append(missing, t.ID)
+	}
+
+	if len(missing) == 0 {
+		return nil
+	}
+	s.logger.Warn("scheduler: tasks are Queued but missing from dispatch queue",
+		slog.Int("missing_count", len(missing)),
+		slog.Int("queue_len", len(inQueue)),
+		slog.Any("task_ids", missing))
+	return missing
 }
 
 // matchClient finds the best-fit client for a task.
@@ -288,6 +533,7 @@ func (s *Scheduler) dispatch(task *reef.Task, client *reef.ClientInfo) error {
 func (s *Scheduler) HandleTaskCompleted(taskID string, result *reef.TaskResult) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.gateCache.forget(taskID) // 终态后不再需要 gate 结论
 
 	task, ok := s.tasks[taskID]
 	if !ok {
@@ -362,6 +608,7 @@ func (s *Scheduler) HandleTaskCompleted(taskID string, result *reef.TaskResult) 
 // HandleTaskFailed processes a task failure report from a client.
 func (s *Scheduler) HandleTaskFailed(taskID string, taskErr *reef.TaskError, attemptHistory []reef.AttemptRecord) error {
 	s.mu.Lock()
+	defer s.gateCache.forget(taskID) // 终态后不再需要 gate 结论
 
 	task, ok := s.tasks[taskID]
 	if !ok {
@@ -464,6 +711,7 @@ func (s *Scheduler) HandleTaskFailed(taskID string, taskErr *reef.TaskError, att
 func (s *Scheduler) HandleTaskCancelled(taskID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.gateCache.forget(taskID) // 终态后不再需要 gate 结论
 
 	task, ok := s.tasks[taskID]
 	if !ok {
@@ -701,10 +949,13 @@ func (s *Scheduler) ClaimAndDispatch(taskID, clientID string) (bool, string, err
 		return false, task.AssignedClient, nil
 	}
 	// 任务级 gate 准入（拉模式）：没审批就不让抢，并告诉 client 原因。
-	if gb := s.gateBoard; gb != nil {
-		if admitted, reason := gb.GateAdmitted(taskID); !admitted {
-			// 注意：本函数用 defer s.mu.Unlock()，这里不能再显式解锁（会 double-unlock panic）。
-			return false, "", fmt.Errorf("gate not approved: %s", reason)
+	// 同样只看声明了门控的任务 —— 见 TryDispatch 里同一处判断的注释。
+	if task.GateRequired {
+		if gb := s.gateBoard; gb != nil {
+			if admitted, reason := s.gateAdmit(gb, taskID); !admitted {
+				// 注意：本函数用 defer s.mu.Unlock()，这里不能再显式解锁（会 double-unlock panic）。
+				return false, "", fmt.Errorf("gate not approved: %s", reason)
+			}
 		}
 	}
 

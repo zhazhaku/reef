@@ -143,3 +143,10 @@ require (
 )
 
 replace github.com/bwmarrin/discordgo => github.com/yeongaori/discordgo-fork v0.0.0-20260319072544-e8e546f5d532
+
+// 2026-11-27: 32 位（armv7l）编译补丁。
+// larksuite/oapi-sdk-go v3.5.4 的 service/drive/v1/api_ext.go:30 把 math.MaxInt64
+// 赋给 int 字段，在 32 位上溢出，导致整个 feishu 包无法为 arm 编译。
+// 上游用 build tag 让 32 位走 stub，小澜（树莓派 armv7l）因此完全没有飞书通道。
+// 补丁只改这一行为 math.MaxInt（平台自适应），并把 arm 加入真实实现的 build tag。
+replace github.com/larksuite/oapi-sdk-go/v3 => ./third_party/larksuite-oapi-sdk-go-v3

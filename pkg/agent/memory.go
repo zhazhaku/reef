@@ -8,6 +8,7 @@ package agent
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,10 +61,31 @@ func (ms *MemoryStore) ReadLongTerm() string {
 }
 
 // WriteLongTerm writes content to the long-term memory file (MEMORY.md).
+//
+// 这是 MEMORY.md 的**唯一写入闸门**（P1-B）：内容超过软阈时把最旧的
+// ### 段剪到 memory/archive/YYYYMM.md 并留指针；超过硬阈则拒绝写入、
+// 全文转入当日日记并返回 ErrMemoryHardLimit。细节见 memory_gate.go。
+//
+// 签名保持不变：reflector.go 的两处调用无需改动。
 func (ms *MemoryStore) WriteLongTerm(content string) error {
-	// Use unified atomic write utility with explicit sync for flash storage reliability.
-	// Using 0o600 (owner read/write only) for secure default permissions.
-	return fileutil.WriteFileAtomic(ms.memoryFile, []byte(content), 0o600)
+	res, err := ms.writeLongTermGated(content)
+
+	// 归档或拒写必须留痕：这是「闸门真的动作了」的唯一外部证据。
+	// 正常写入（未触发任何阈值）不记日志，否则每轮 turn 都会刷一行。
+	if res.ArchivedSections > 0 || res.DroppedToDaily {
+		slog.Warn("memory gate: MEMORY.md 触发阈值",
+			"sections_archived", res.ArchivedSections,
+			"archive_path", res.ArchivePath,
+			"backup_path", res.BackupPath,
+			"bytes_before", res.OriginalBytes,
+			"bytes_after", res.FinalBytes,
+			"dropped_to_daily", res.DroppedToDaily,
+			"hard_limit_bytes", memoryHardMaxBytes,
+			"soft_max_lines", memorySoftMaxLines,
+			"soft_max_bytes", memorySoftMaxBytes,
+		)
+	}
+	return err
 }
 
 // ReadToday reads today's daily note.

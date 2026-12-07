@@ -40,6 +40,7 @@ func main() {
 		leaseTTL   = flag.Duration("lease-ttl", 15*time.Minute, "claim lease duration")
 		renewWin   = flag.Duration("renew-window", 3*time.Minute, "client must renew within this window")
 		progressGap = flag.Duration("progress-gap", 30*time.Second, "min interval between persisted progress events per task")
+		leaseLogGap = flag.Duration("lease-log-gap", 0, "min interval between persisted task_lease_renewed per task (0 = lease-ttl/3, <0 = log every renewal)")
 	)
 	flag.Parse()
 
@@ -64,6 +65,7 @@ func main() {
 		LeaseTTL:    *leaseTTL,
 		RenewWindow: *renewWin,
 		ProgressGap: *progressGap,
+		LeaseLogGap: *leaseLogGap,
 		Logger:      logger,
 	})
 	if err != nil {

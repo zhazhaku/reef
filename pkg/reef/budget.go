@@ -57,9 +57,15 @@ func BudgetFrom(ctx context.Context) *Budget {
 	return nil
 }
 
-// Used 返回已消耗的 token 累计值（不限额时返回 0）。
+// Used 返回已消耗的 token 累计值。
+//
+// 注意：不限额（Limit<=0）时也返回真实计数 —— 这是记忆融合 P3 的数据源。
+// 旧实现不限额时返回 0，后果是「没设预算的任务完全不采集消耗」：
+// 账本里 149 条 task_created 的 budget_tokens 全是 0，而 tokens_used 只有
+// 1 条测试数据，预算建议表因此无从学起（且是幸存者偏差 —— 只看到「已经
+// 设了预算的任务花了多少」，看不到「没设预算的任务实际要花多少」）。
 func (b *Budget) Used() int64 {
-	if b == nil || b.Limit <= 0 {
+	if b == nil {
 		return 0
 	}
 	return b.used.Load()
@@ -92,8 +98,13 @@ func (b *Budget) Exhausted() bool {
 //	usedAfter 记账后的累计值（不限额时为 0）
 //	warn     是否刚刚跨过 95%（每个 Budget 只返回一次 true）
 func (b *Budget) Charge(tokens int64) (bool, int64, bool) {
-	if b == nil || b.Limit <= 0 {
-		return true, 0, false // 不限额：不做任何除法/比较
+	if b == nil {
+		return true, 0, false
+	}
+	if b.Limit <= 0 {
+		// 不限额：仍要记账（记忆融合 P3 的数据源），但永不熔断、永不预警。
+		// 旧实现在这里直接 return，导致不限额任务的消耗恒为 0。
+		return true, b.used.Add(tokens), false
 	}
 
 	prev := b.used.Add(tokens) // ← 先记账（即使下面要熔断）
