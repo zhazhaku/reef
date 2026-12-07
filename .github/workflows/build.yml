@@ -2,7 +2,10 @@ name: build
 
 on:
   push:
-    branches: [ "main" ]
+    # main 与 master 长期同指（历史上曾因默认分支是 master 而两条线各走各的），
+    # 只写 "main" 时推 master 不会触发 CI —— 那种漏测是静默的。
+    # 两个都列上，谁被推都跑一遍。
+    branches: [ "main", "master" ]
 
 jobs:
   build:
