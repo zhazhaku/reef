@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # 必须拉完整历史 + tag。
           # Makefile:22 用 `git describe --tags --always --dirty` 生成版本号，
