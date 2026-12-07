@@ -252,7 +252,7 @@ func (p *ClientPool) SpawnClient(role string, skills []string) (*ManagedClient, 
 	}
 
 	cmd := exec.Command(p.opts.ReefBin, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachFromParent(cmd)
 	cmd.Env = append(os.Environ(),
 		"REEF_HOME="+homeDir,
 		"REEF_API_KEY="+p.opts.Token,

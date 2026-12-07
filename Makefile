@@ -335,8 +335,13 @@ build-all: generate
 	GOOS=linux GOARCH=arm GOARM=7 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-armv7 ./$(CMD_DIR)
 	GOOS=darwin GOARCH=arm64 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-arm64 ./$(CMD_DIR)
 	GOOS=windows GOARCH=amd64 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe ./$(CMD_DIR)
-	GOOS=netbsd GOARCH=amd64 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-netbsd-amd64 ./$(CMD_DIR)
-	GOOS=netbsd GOARCH=arm64 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-netbsd-arm64 ./$(CMD_DIR)
+	# netbsd 已从 build-all 移除（2026-12-07）：
+	#   modernc.org/sqlite@v1.48.2 的 netbsd 生成代码有上游 bug ——
+	#   lib/sqlite_netbsd_amd64.go 里 mu.enter / mu.leave 在 netbsd 的
+	#   mutex 类型上不存在，编译直接报 undefined。
+	#   上游从 v1.13.4-pre.netbsd.amd64 起就把 netbsd 标为 pre，
+	#   至今（v1.64.0）未正式发布 netbsd 支持。
+	#   需要时手工交叉编译并自行替换 sqlite 依赖。
 	@echo "Core builds complete"
 
 ## install: Install picoclaw to system and copy builtin skills

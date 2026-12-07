@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/zhazhaku/reef/pkg/reef/ledger"
@@ -107,9 +106,11 @@ func ledgerOwnership(dir string) (map[string]int, error) {
 		if err != nil {
 			continue
 		}
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			key := fmt.Sprintf("%d:%d", st.Uid, st.Gid)
-			out[key]++
+		// 平台相关逻辑收在 ledger.FileOwner 里：Unix 取 POSIX uid/gid，
+		// Windows 恒返回 -1（那里没有 syscall.Stat_t）。
+		uid, gid := ledger.FileOwner(fi)
+		if uid >= 0 {
+			out[fmt.Sprintf("%d:%d", uid, gid)]++
 		}
 	}
 	return out, nil

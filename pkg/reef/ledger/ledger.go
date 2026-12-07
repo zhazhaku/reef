@@ -30,7 +30,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -533,9 +532,9 @@ func (l *Ledger) RewriteChain() (RewriteResult, error) {
 	ownerUID, ownerGID := -1, -1
 	if len(files) > 0 {
 		if fi, err := os.Stat(files[0]); err == nil {
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-				ownerUID, ownerGID = int(st.Uid), int(st.Gid)
-			}
+			// 平台相关：Unix 走 syscall.Stat_t，Windows 恒返回 (-1, -1)。
+			// 见 owner_unix.go / owner_windows.go。
+			ownerUID, ownerGID = FileOwner(fi)
 		}
 	}
 
