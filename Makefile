@@ -332,7 +332,11 @@ build-all: generate
 	#   没有 32 位 mipsle 的实现，编译必然报
 	#   "build constraints exclude all Go files"。
 	#   需要 mipsle 时单独跑 make build-linux-mipsle（该目标保留原样）。
-	GOOS=linux GOARCH=arm GOARM=7 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-armv7 ./$(CMD_DIR)
+	# 上一处的 linux-arm 与此处 armv7 是【完全相同的编译】：
+	#   GOOS=linux GOARCH=arm GOARM=7，仅输出文件名不同。
+	# 直接复制产物，省掉一次约 40-60s 的重复交叉编译。
+	# 安全性：make recipe 顺序执行 + 遇错即停，走不到这里就说明 linux-arm 已成功产出。
+	@cp $(BUILD_DIR)/$(BINARY_NAME)-linux-arm $(BUILD_DIR)/$(BINARY_NAME)-linux-armv7
 	GOOS=darwin GOARCH=arm64 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-arm64 ./$(CMD_DIR)
 	GOOS=windows GOARCH=amd64 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe ./$(CMD_DIR)
 	# netbsd 已从 build-all 移除（2026-12-07）：

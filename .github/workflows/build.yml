@@ -10,6 +10,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # 必须拉完整历史 + tag。
+          # Makefile:22 用 `git describe --tags --always --dirty` 生成版本号，
+          # 默认 shallow clone（depth=1）没有 tag，`--always` 会静默退化成
+          # 短 hash（如 8274e17），发布产物的版本号就全是错的。
+          # 这类失效不报错、不影响构建成功，只能靠版本号本身看出来。
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -18,3 +25,10 @@ jobs:
 
       - name: Build core binaries
         run: make build-all
+
+      # 把注入结果打到日志里，作为「版本号真的注进去了」的证据。
+      # 判据：这里应出现 v3.x.x / v3.x.x-N-g<hash>，而不是裸短 hash 或 dev。
+      # 加 || true 是为了不让「version 子命令需要额外环境」这种次要问题
+      # 把一次成功的构建判红 —— 版本是否正确由日志人工核对。
+      - name: Show built version
+        run: ./build/reef-linux-amd64 version || true
