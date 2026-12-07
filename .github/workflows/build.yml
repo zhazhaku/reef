@@ -7,6 +7,17 @@ on:
     # 两个都列上，谁被推都跑一遍。
     branches: [ "main", "master" ]
 
+# 两个分支同指时，同一次推送会在 main 和 master 各触发一个 run —— 实测
+# aa5a9d4c 就是两个 run（358s + 449s），编译两遍完全相同的代码。
+# 按 commit SHA 建并发组：后到的取消先到的，只完整编译一遍。
+#
+# 组里只放 sha，不放 ref —— 这是有意的：若 master 真出现与 main 不同的
+# 独立提交（SHA 不同），两者自然落在不同组，各自照常编译，不会互相取消。
+# 也就是说「去重」只发生在「同一份代码」上，不会掩盖任何真实的差异。
+concurrency:
+  group: build-${{ github.sha }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
